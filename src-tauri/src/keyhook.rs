@@ -81,7 +81,7 @@ mod win {
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP as KEYBD_UP, SendInput,
         VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -89,6 +89,11 @@ mod win {
         MSG, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
         WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
     };
+
+    /// Windows has been told about the current Win press (a combination), so its release must pass.
+    static WIN_SENT: AtomicBool = AtomicBool::new(false);
+    /// Which Win key is being held back (0 = none).
+    static WIN_VK: AtomicU32 = AtomicU32::new(0);
 
     static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
     static KEYS: Mutex<Keys> = Mutex::new(Keys {
@@ -123,25 +128,84 @@ mod win {
         }
     }
 
-    /// A key no app uses (0xE8, "unassigned"), tapped before the lone Win release so Windows sees
-    /// Win as part of a combination and doesn't open its own Start.
-    fn mask() {
-        let key = |flags| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0xE8),
-                    dwFlags: flags,
-                    ..Default::default()
+    /// Press these keys in order (all injected, so this hook ignores them).
+    fn send_down(vks: &[u32]) {
+        let ins: Vec<INPUT> = vks
+            .iter()
+            .map(|&vk| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk as u16),
+                        dwFlags: Default::default(),
+                        ..Default::default()
+                    },
                 },
-            },
-        };
+            })
+            .collect();
         unsafe {
-            SendInput(
-                &[key(Default::default()), key(KEYEVENTF_KEYUP)],
-                size_of::<INPUT>() as i32,
-            );
+            SendInput(&ins, size_of::<INPUT>() as i32);
         }
+    }
+
+    /// Newest guard wins; older ones stop.
+    static GUARD_GEN: AtomicU32 = AtomicU32::new(0);
+
+    /// Windows' own Search/Start can still surface next to ours: a Win press made while our Start
+    /// is up doesn't always reach this hook. Watch while our Start is open. If Search takes the
+    /// foreground, close it (Escape), then finish what the press meant: a press soon after opening
+    /// is the same press (keep ours open), a later one is the toggle (close ours).
+    fn guard_search(app: tauri::AppHandle) {
+        use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+        let my_gen = GUARD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        std::thread::spawn(move || {
+            let opened = std::time::Instant::now();
+            let mut quiet = 0;
+            while GUARD_GEN.load(Ordering::SeqCst) == my_gen && opened.elapsed().as_secs() < 120 {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                let open_now = crate::popup::state().is_some_and(|m| m.mode == "start");
+                if !open_now {
+                    quiet += 1;
+                    if quiet > 40 {
+                        return;
+                    }
+                } else {
+                    quiet = 0;
+                }
+                let mut buf = [0u16; 64];
+                let n = unsafe { GetClassNameW(GetForegroundWindow(), &mut buf) } as usize;
+                if String::from_utf16_lossy(&buf[..n]) != "Windows.UI.Core.CoreWindow" {
+                    continue;
+                }
+                let esc = |flags| INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0x1B),
+                            dwFlags: flags,
+                            ..Default::default()
+                        },
+                    },
+                };
+                unsafe {
+                    SendInput(
+                        &[esc(Default::default()), esc(KEYBD_UP)],
+                        size_of::<INPUT>() as i32,
+                    );
+                }
+                let toggle_off = open_now && opened.elapsed().as_millis() > 450;
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                let a = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if toggle_off {
+                        crate::popup::hide(&a);
+                    } else {
+                        crate::popup::open(&a, "start", String::new(), None);
+                    }
+                });
+                return;
+            }
+        });
     }
 
     unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -150,34 +214,67 @@ mod win {
             if k.flags.0 & LLKHF_INJECTED.0 == 0 {
                 let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
                 let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+                let lone = LONE_WIN.load(Ordering::Relaxed);
+                let is_win = k.vkCode == VK_LWIN || k.vkCode == VK_RWIN;
+                let sent = WIN_SENT.load(Ordering::SeqCst);
                 // Win+L (or anything else that switches to the secure desktop) lets go of Win where
-                // this hook can't see it. Check the real key state before treating a key as Win+key.
-                if keys.win_down && down && k.vkCode != VK_LWIN && k.vkCode != VK_RWIN {
+                // this hook can't see it. Once Windows has been told about the Win press (WIN_SENT),
+                // check the real key state before treating a key as Win+key.
+                if sent && keys.win_down && down && !is_win {
                     let held =
                         |vk: u32| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
                     if !held(VK_LWIN) && !held(VK_RWIN) {
                         *keys = Keys::default();
+                        WIN_SENT.store(false, Ordering::SeqCst);
                     }
                 }
-                let (swallow, ask, masked) = step(
+                let sent = WIN_SENT.load(Ordering::SeqCst);
+                let (swallow, ask, _masked) = step(
                     &mut keys,
                     k.vkCode,
                     down,
-                    LONE_WIN.load(Ordering::Relaxed),
+                    lone,
                     NUMBERS.load(Ordering::Relaxed),
                 );
-                if masked {
-                    mask();
-                }
                 if let (Some(ask), Some(app)) = (ask, APP.get()) {
                     let a = app.clone();
                     let _ = app.run_on_main_thread(move || match ask {
-                        Ask::Start => crate::popup::toggle(&a, "start", String::new(), None),
+                        Ask::Start => {
+                            crate::popup::toggle(&a, "start", String::new(), None);
+                            if crate::popup::state().is_some_and(|m| m.mode == "start") {
+                                guard_search(a.clone());
+                            }
+                        }
                         Ask::App(n) => crate::app_number(&a, n as usize),
                     });
                 }
                 if swallow {
                     return LRESULT(1);
+                }
+                if lone {
+                    // Windows never sees a lone Win press, so its own Start can't open (masking the
+                    // release with another key proved unreliable). Win is held back until another key
+                    // joins it; then Win and that key are sent together, as if typed that way.
+                    if is_win {
+                        if !sent {
+                            if !down {
+                                WIN_VK.store(0, Ordering::SeqCst);
+                            } else {
+                                WIN_VK.store(k.vkCode, Ordering::SeqCst);
+                            }
+                            return LRESULT(1);
+                        }
+                        if !down {
+                            WIN_SENT.store(false, Ordering::SeqCst);
+                        }
+                    } else if down && keys.win_down && !sent {
+                        let win = WIN_VK.load(Ordering::SeqCst);
+                        if win != 0 {
+                            WIN_SENT.store(true, Ordering::SeqCst);
+                            send_down(&[win, k.vkCode]);
+                            return LRESULT(1);
+                        }
+                    }
                 }
             }
         }

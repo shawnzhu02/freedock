@@ -562,9 +562,31 @@ pub mod win {
         let (seen, next) = g.get_or_insert_with(|| (HashMap::new(), 0));
         stable_order(&mut apps, seen, next);
         for a in &mut apps {
-            a.icon = a.exe.clone().or_else(|| a.lnk.clone());
+            a.icon = a
+                .exe
+                .as_deref()
+                .and_then(store_icon)
+                .or_else(|| a.exe.clone())
+                .or_else(|| a.lnk.clone());
         }
         apps
+    }
+
+    /// A Store app's exe (under WindowsApps) has no icon of its own, so the shell hands back the
+    /// generic one. Its real icon lives on the package's Applications-folder entry, found by the
+    /// package family: `<Name>_<version>_<arch>__<publisher>` on disk, `<Name>_<publisher>!App` as id.
+    fn store_icon(exe: &str) -> Option<String> {
+        let lower = exe.to_lowercase();
+        let key = r"\windowsapps\";
+        let i = lower.find(key)?;
+        let dir = exe[i + key.len()..].split('\\').next()?;
+        let (head, publisher) = dir.rsplit_once("__")?;
+        let name = head.split('_').next()?;
+        let want = format!(r"shell:AppsFolder\{name}_{publisher}!").to_lowercase();
+        crate::startmenu::win::apps()
+            .into_iter()
+            .find(|a| a.id.to_lowercase().starts_with(&want))
+            .map(|a| a.id)
     }
 
     // ---------------------------------------------------------------- icons

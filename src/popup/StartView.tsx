@@ -34,6 +34,8 @@ export default function StartView({ opened }: { opened: number }) {
   const [info, setInfo] = useKept<Info>("start.info", { pins: [], recent: [], user: "" });
   const [files, setFiles] = useKept<FileItem[]>("start.files", []);
   const [q, setQ] = useState("");
+  /** Right-click menu on an app, like Windows' Start: open, run as administrator, pin, uninstall. */
+  const [menu, setMenu] = useState<{ app: StartApp; x: number; y: number } | null>(null);
   const [sel, setSel] = useState(0);
   const box = useRef<HTMLInputElement>(null);
   const loadInfo = () => invoke<Info>("start_state").then(setInfo).catch(() => {});
@@ -143,7 +145,7 @@ export default function StartView({ opened }: { opened: number }) {
       onClick={() => open(a.id)}
       onContextMenu={(e) => {
         e.preventDefault();
-        pin(a.id, !info.pins.includes(a.id));
+        setMenu({ app: a, x: Math.min(e.clientX, window.innerWidth - 190), y: Math.min(e.clientY, window.innerHeight - 170) });
       }}
       {...extra}
     >
@@ -228,7 +230,17 @@ export default function StartView({ opened }: { opened: number }) {
   };
 
   return (
-    <div className="view start">
+    <div className="view start" onClick={() => menu && setMenu(null)}>
+      {menu && (
+        <div className="stpower stctx" role="menu" style={{ left: menu.x, top: menu.y, right: "auto", bottom: "auto" }} onClick={(e) => e.stopPropagation()}>
+          <button role="menuitem" onClick={() => (open(menu.app.id), setMenu(null))}>Open</button>
+          <button role="menuitem" onClick={() => (open(menu.app.id, true), setMenu(null))}>Run as administrator</button>
+          <button role="menuitem" onClick={() => (pin(menu.app.id, !info.pins.includes(menu.app.id)), setMenu(null))}>
+            {info.pins.includes(menu.app.id) ? "Unpin from Start" : "Pin to Start"}
+          </button>
+          <button role="menuitem" onClick={() => (open("ms-settings:appsfeatures"), setMenu(null))}>Uninstall</button>
+        </div>
+      )}
       <input
         ref={box}
         className="psearch stsearch"

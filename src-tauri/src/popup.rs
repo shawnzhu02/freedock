@@ -427,7 +427,7 @@ pub fn prepare(app: &AppHandle) {
 /// Appends one line to `%APPDATA%\freedock\popup.log` (kept under 64 KB), so a flyout that got
 /// stuck can be traced afterwards. Written: opens, the page saying it is ready, reveals, closes,
 /// safety-net closes and the self-test.
-fn log(what: &str) {
+pub(crate) fn log(what: &str) {
     use std::io::Write;
     let path = crate::settings::dir().join("popup.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024) {
@@ -607,6 +607,8 @@ pub fn open(app: &AppHandle, mode: &str, prefill: String, anchor: Option<f64>) {
     }
     crate::webmem::set_low(&win, false);
     #[cfg(windows)]
+    remember_foreground();
+    #[cfg(windows)]
     cloak_until_ready(&win);
     let _ = win.show();
     let _ = win.set_focus();
@@ -718,6 +720,54 @@ pub fn hide(app: &AppHandle) {
         hide_window(&w);
     }
     hidden(app);
+    #[cfg(windows)]
+    restore_foreground();
+}
+
+/// The window that had focus when the popup opened. Hiding the popup would otherwise leave focus
+/// to whatever Windows picks next, which can be its own (hidden) Search window.
+#[cfg(windows)]
+static PREV_FG: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(windows)]
+fn remember_foreground() {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if !fg.0.is_null() && pid != std::process::id() {
+            PREV_FG.store(fg.0 as isize, Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn restore_foreground() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
+        SetForegroundWindow,
+    };
+    let prev = PREV_FG.swap(0, Ordering::SeqCst);
+    if prev == 0 {
+        return;
+    }
+    unsafe {
+        let h = HWND(prev as *mut _);
+        if !IsWindowVisible(h).as_bool() {
+            return;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        // Only when focus is still ours or nobody's; never take it back from a window the user chose.
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(GetForegroundWindow(), &mut buf) as usize;
+        let shell = String::from_utf16_lossy(&buf[..n]) == "Windows.UI.Core.CoreWindow";
+        if pid == std::process::id() || shell || GetForegroundWindow().0.is_null() {
+            let _ = SetForegroundWindow(h);
+        }
+    }
 }
 
 /// Bumped on every preview, so an older preview's watcher knows to stop.
