@@ -39,8 +39,11 @@ template. Clone it, tell your agent what you want ("a widget with my Steam frien
   Docker, projects, Claude usage and sessions, Quick Ask, stickers, and more. [Full list](docs/WIDGETS.md).
 - **Moods.** Saved layouts you switch between: Daily, Focus, Coding, or your own. Each has its own
   widgets and, if you like, its own look. One click, a scroll, or Ctrl+Alt+Shift+M.
-- **Looks.** Glass that refracts your wallpaper (or the live screen), tinted, midnight, black, white
-  or clear; a floating pill or a full-width bar; any edge of any monitor; size, roundness, accent.
+- **Looks.** Glass that refracts your wallpaper (or the live screen), in six kinds (liquid, tinted,
+  midnight, frost, smoke, your accent colour), or flat black, graphite, white or clear. Tune the
+  glass yourself: blur, refraction, thickness, colour split, vividness, shine, frost and its colour,
+  or pick a preset. A floating pill or a full-width bar; any edge of any monitor; size, roundness,
+  accent.
 - **Shows up when you want it.** Always, Smart (tucks away while a window is maximized) or Auto-hide,
   with how close and how long you set yourself.
 - **Your calendar, your to-dos.** Paste a private iCal link from Google, Outlook or iCloud; keep a

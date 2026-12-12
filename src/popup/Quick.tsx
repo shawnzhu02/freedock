@@ -419,7 +419,7 @@ export default function Quick({ opened }: { opened: number }) {
   const waiting = (id: string) =>
     id === "wifi" || id === "bluetooth" ? radios === null : id === "dark" ? dark === undefined : extra === null;
   const shown = (id: string): ReactElement | null =>
-    waiting(id) ? <Tile icon={ICONS[id] ?? <span />} name={TILE_NAMES[id]} sub="" /> : tile(id);
+    waiting(id) ? <Tile icon={id === "wifi" ? <WifiGlyph level={4} /> : id === "bluetooth" ? <BtGlyph /> : ICONS[id]} name={TILE_NAMES[id]} sub="" /> : tile(id);
   const tile = (id: string): ReactElement | null => {
     switch (id) {
       case "wifi":

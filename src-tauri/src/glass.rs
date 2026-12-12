@@ -81,7 +81,8 @@ pub fn halve(bgra: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
 }
 
 pub fn live_wanted(s: &crate::settings::Settings) -> bool {
-    s.glass_live && matches!(s.style.as_str(), "glass" | "tinted" | "midnight")
+    // A picture of the user's own stands in for the screen: nothing to grab then.
+    s.glass_live && crate::settings::is_glass(&s.style) && s.glass_image.is_empty()
 }
 
 #[cfg(windows)]
@@ -244,15 +245,9 @@ pub mod win {
     pub fn start(app: tauri::AppHandle) {
         use tauri::{Emitter, Manager};
         std::thread::spawn(move || {
-            let mut targets: Vec<Target> = TARGETS
-                .iter()
-                .map(|_| Target {
-                    canvas: None,
-                    last: 0,
-                    changed_at: Instant::now(),
-                    excluded: None,
-                })
-                .collect();
+            // One per window that draws glass: the fixed ones, plus an extra dock per other monitor.
+            let mut targets: std::collections::HashMap<String, Target> =
+                std::collections::HashMap::new();
             let mut wait = Duration::from_millis(33);
             loop {
                 std::thread::sleep(wait);
@@ -261,7 +256,24 @@ pub mod win {
                 let Some(live) = crate::appbar::with_settings(|_, s| live_wanted(s)) else {
                     continue;
                 };
-                for (label, t) in TARGETS.iter().zip(targets.iter_mut()) {
+                let extras = crate::appbar::extras();
+                targets.retain(|l, _| TARGETS.contains(&l.as_str()) || extras.contains(l));
+                FRAMES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|l, _| TARGETS.contains(&l.as_str()) || extras.contains(l));
+                for label in TARGETS
+                    .iter()
+                    .copied()
+                    .chain(extras.iter().map(|s| s.as_str()))
+                {
+                    let t = targets.entry(label.to_string()).or_insert_with(|| Target {
+                        canvas: None,
+                        last: 0,
+                        changed_at: Instant::now(),
+                        excluded: None,
+                    });
+                    let label = &label;
                     let Some(h) = app.get_webview_window(label).and_then(|w| w.hwnd().ok()) else {
                         continue;
                     };
@@ -271,7 +283,7 @@ pub mod win {
                         t.excluded = Some((raw, live));
                     }
                     let showing = unsafe { IsWindowVisible(h) }.as_bool()
-                        && (*label != "dock" || crate::visibility::win::shown());
+                        && (!crate::is_dock(label) || crate::visibility::win::shown_for(label));
                     if !live || !showing {
                         t.canvas = None;
                         t.last = 0;

@@ -2,14 +2,28 @@
 // costs nothing. `document.visibilityState` alone isn't enough: tucking the dock only slides it off
 // screen (a CSS transform), so the page still reports "visible".
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 let dockShown = true;
 const wakers = new Set<() => void>();
 
+/** A dock window's label: "dock", or "dock-DISPLAY2" for the extra dock on another monitor. */
+export function isDock(label: string): boolean {
+  return label === "dock" || label.startsWith("dock-");
+}
+
+/** This window's label ("dock" outside Tauri, as in unit tests and previews). */
+export function windowLabel(): string {
+  try {
+    return getCurrentWindow().label;
+  } catch {
+    return "dock";
+  }
+}
+
 try {
-  if (getCurrentWindow().label === "dock") {
+  if (isDock(getCurrentWindow().label)) {
     // Rust sends `dock-visibility` only when it changes, so a dock that starts tucked (Smart with a
     // maximized window, or Auto-hide) must ask once, or every poller runs until it is first shown.
     invoke<boolean>("dock_visible")
@@ -17,7 +31,8 @@ try {
         if (typeof v === "boolean") dockShown = v;
       })
       .catch(() => {});
-    listen<boolean>("dock-visibility", (e) => {
+    // Each dock tucks on its own: hear only this window's event.
+    getCurrentWebviewWindow().listen<boolean>("dock-visibility", (e) => {
       const was = dockShown;
       dockShown = e.payload;
       // Coming back into view: let pollers refresh right away instead of waiting a whole interval.

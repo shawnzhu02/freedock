@@ -12,13 +12,18 @@
   --fg-rgb: 255, 255, 255;
   --accent: #ff453a;
   --radius: 16px;
-  font-family: "Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  font-family: var(--font, "Inter Variable"), "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   color: var(--ink);
 }
 html, body, #root { margin: 0; height: 100%; background: transparent; overflow: hidden; user-select: none; }
 .style-tinted { --bg: rgba(80, 120, 220, 0.4); }
 .style-midnight { --bg: rgba(10, 14, 30, 0.8); --edge: rgba(255, 255, 255, 0.14); }
+/* frost, smoke and accent are glass too; these fills show only while the glass can't draw */
+.style-frost { --bg: rgba(150, 158, 176, 0.62); --edge: rgba(255, 255, 255, 0.4); }
+.style-smoke { --bg: rgba(38, 40, 46, 0.74); --edge: rgba(255, 255, 255, 0.16); }
+.style-accent { --bg: color-mix(in srgb, var(--accent) 36%, rgba(22, 24, 30, 0.62)); }
 .style-black { --bg: #0b0b0d; --edge: #26262a; }
+.style-graphite { --bg: linear-gradient(180deg, #35373d, #292b30); --edge: rgba(255, 255, 255, 0.1); --cell: rgba(255, 255, 255, 0.06); }
 .style-white { --bg: rgba(248, 248, 250, 0.96); --edge: #ddd; --ink: #111; --ink2: #666; --fg-rgb: 0, 0, 0;
   --cell: rgba(0, 0, 0, 0.045); --cell-edge: rgba(0, 0, 0, 0.06); --cell-hover: rgba(0, 0, 0, 0.09); }
 .style-clear { --bg: transparent; --edge: transparent; --cell: rgba(20, 20, 24, 0.45); }
@@ -495,3 +500,7 @@ button.cell.meeting { flex-direction: column; align-items: flex-start; justify-c
 /* Digits all the same width everywhere on the dock, so clocks, timers and percentages don't jiggle
    the cells next to them every time a number changes. */
 .dock { font-variant-numeric: tabular-nums; }
+
+/* tile backgrounds off: widgets sit straight on the bar, and only the one under the pointer lights up */
+.dock.bare { --cell: transparent; --cell-edge: transparent; }
+.dock.bare .cell { border-radius: 14px; }

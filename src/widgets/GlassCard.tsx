@@ -1,6 +1,7 @@
-import { useCallback, useState, type ReactNode } from "react";
+import { useCallback, useState, type CSSProperties, type ReactNode } from "react";
 import Glass, { GLASS_STYLES } from "./Glass";
 import type { Settings } from "../settings";
+import { glassLook } from "../lib/styles";
 
 /** A card (the settings panel or the agents' popup) in the dock's liquid glass: the same live screen,
  *  tint and shader, blurred more and veiled darker so text stays readable. Without a glass style, or
@@ -18,7 +19,8 @@ export default function GlassCard({ className, settings, window, children, enter
   const glass = GLASS_STYLES.includes(settings.style);
   return (
     <div
-      className={`${className}${glass && ok ? " has-glass" : ""}`}
+      className={`${className} style-${settings.style}${glass && ok ? " has-glass" : ""}`}
+      style={{ "--accent": settings.accent } as CSSProperties}
       data-enter={enter}
       data-motion={settings.popup_motion ?? "warp"}
       data-edge={settings.edge}
@@ -30,6 +32,7 @@ export default function GlassCard({ className, settings, window, children, enter
           radius={16}
           tint={settings.glass_tint}
           blur={settings.glass_blur * 1.8}
+          glass={glassLook(settings)}
           live={settings.glass_live}
           onReady={onReady}
           autoShade

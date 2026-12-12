@@ -1,5 +1,6 @@
 import type React from "react";
 import { useKept } from "../lib/kept";
+import { onDprChange } from "../lib/dpr";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -70,7 +71,16 @@ function Fit({ children, opened, active }: { children: React.ReactNode; opened: 
   useLayoutEffect(() => {
     const ro = new ResizeObserver(send);
     ro.observe(ref.current!);
-    return () => ro.disconnect();
+    // The flyout landed on a monitor with another scale: Rust sizes the window in that monitor's
+    // pixels, so it gets the height again.
+    const offDpr = onDprChange(() => {
+      last.current = 0;
+      send();
+    });
+    return () => {
+      ro.disconnect();
+      offDpr();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   // Every open first sizes the window for its mode, so even an unchanged height must be sent again.
@@ -327,6 +337,20 @@ function Ask({ prefill, opened }: { prefill: string; opened: number }) {
     box.current?.focus();
   };
   const lastAnswer = [...turns].reverse().find((t) => t.role === "claude" && t.text)?.text;
+  // Kept in memory so reopening the flyout shows the current choice at once; Rust owns the real value.
+  const [model, setModel] = useKept<string>("ask.model", "");
+  useEffect(() => {
+    if (opened) invoke<{ ask_model: string }>("get_settings").then((s) => setModel(s.ask_model ?? ""));
+  }, [opened, setModel]);
+  const pickModel = (m: string) => {
+    setModel(m);
+    // A new model means a new Claude process, so the conversation starts over.
+    invoke("ask_set_model", { model: m });
+    setTurns([]);
+    setBusy(false);
+    setNote(m ? `Now using ${m}. New conversation.` : "Using Claude Code's default model. New conversation.");
+    box.current?.focus();
+  };
 
   return (
     <>
@@ -334,6 +358,12 @@ function Ask({ prefill, opened }: { prefill: string; opened: number }) {
         <b>Quick Ask</b>
         <span className="sub">nothing is saved</span>
         <span className="sp" />
+        <select className="ghost" title="Model (switching starts a new conversation)" value={model} disabled={busy} onChange={(e) => pickModel(e.target.value)}>
+          <option value="">Default</option>
+          <option value="sonnet">Sonnet</option>
+          <option value="opus">Opus</option>
+          <option value="haiku">Haiku</option>
+        </select>
         {lastAnswer && (
           <button className="ghost" onClick={() => navigator.clipboard.writeText(lastAnswer)}>
             Copy

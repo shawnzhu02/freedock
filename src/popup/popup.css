@@ -6,7 +6,7 @@
   --ink: #f2f3f5;
   --ink2: rgba(255, 255, 255, 0.55);
   --on: #0a84ff;
-  font: 13.5px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  font: 13.5px/1.45 var(--font, "Inter Variable"), "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   color: var(--ink);
   color-scheme: dark;
 }
@@ -16,6 +16,9 @@ button, input, textarea { font: inherit; color: inherit; }
 
 .card { height: 100%; display: flex; flex-direction: column; background: var(--bg); border: 1px solid rgba(255, 255, 255, .14);
   border-radius: 16px; overflow: hidden; }
+/* a flat style on the dock gives its flyouts the same fill (the glass styles get the glass below) */
+.card.style-black { --bg: #0b0b0d; }
+.card.style-graphite { --bg: #2c2e33; }
 .view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .view[hidden] { display: none; }
 header { display: flex; align-items: center; gap: 8px; padding: 11px 12px 10px 16px; border-bottom: 1px solid var(--line); user-select: none; }
@@ -81,11 +84,21 @@ header b { font-size: 14px; font-weight: 650; }
   user-select: text; }
 .found .x { position: absolute; top: 4px; right: 4px; }
 
-/* Liquid glass (GlassCard): the dock's glass behind the card, under a dark veil for readable text. */
+/* Liquid glass (GlassCard): the dock's glass behind the card. The glass darkens itself over a bright backdrop
+   (autoShade), so the veil on top is thin: the card reads as a slab of glass, not as a dark sheet. Everything
+   inside (rows, fields, tabs) is a lighter pane of the same glass, with a lit top edge. */
 .glass { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1; pointer-events: none; border-radius: 16px; }
-.has-glass { position: relative; isolation: isolate; background: rgba(14, 16, 22, .5);
-  border-color: rgba(255, 255, 255, .2); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .14); }
-.has-glass header { border-bottom-color: rgba(255, 255, 255, .1); }
+.has-glass { position: relative; isolation: isolate;
+  background: linear-gradient(180deg, rgba(20, 22, 30, .26), rgba(12, 14, 20, .4));
+  border-color: rgba(255, 255, 255, .24);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .26), inset 0 -1px 0 rgba(0, 0, 0, .2), inset 0 0 0 1px rgba(255, 255, 255, .04);
+  --soft: rgba(255, 255, 255, .085); --line: rgba(255, 255, 255, .13); --ink2: rgba(255, 255, 255, .66);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, .28); }
+.has-glass header { border-bottom-color: rgba(255, 255, 255, .12); background: linear-gradient(180deg, rgba(255, 255, 255, .07), rgba(255, 255, 255, 0)); }
+.has-glass input, .has-glass textarea, .has-glass select { text-shadow: none; }
+.has-glass ::-webkit-scrollbar { width: 8px; height: 8px; }
+.has-glass ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .22); border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; }
+.has-glass ::-webkit-scrollbar-track { background: transparent; }
 
 /* Background apps: the tray flyout */
 .trayg { display: grid; grid-template-columns: repeat(5, 32px); gap: 8px; padding: 9px; }
@@ -348,7 +361,7 @@ header b { font-size: 14px; font-weight: 650; }
 /* Notes */
 .notesv { display: flex; flex-direction: column; height: 100%; }
 .notesv .nstate { font-size: 11px; color: var(--ink2); }
-.notesv textarea { flex: 1; min-height: 330px; margin: 0 12px 12px; padding: 10px 12px; resize: none; border: 1px solid rgba(255, 255, 255, .1); border-radius: 10px; background: rgba(0, 0, 0, .18); color: var(--ink); font: 13px/1.5 "Segoe UI Variable Text", "Segoe UI", sans-serif; outline: none; scrollbar-width: thin; }
+.notesv textarea { flex: 1; min-height: 330px; margin: 0 12px 12px; padding: 10px 12px; resize: none; border: 1px solid rgba(255, 255, 255, .1); border-radius: 10px; background: rgba(0, 0, 0, .18); color: var(--ink); font: 13px/1.5 var(--font, "Inter Variable"), "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; outline: none; scrollbar-width: thin; }
 .notesv textarea:focus { border-color: rgba(255, 255, 255, .22); }
 
 /* GitHub */
@@ -522,15 +535,39 @@ body.reordering, body.reordering * { cursor: grabbing !important; user-select: n
 .moodedit { align-self: flex-start; }
 
 /* App menu */
-.amwins { display: flex; flex-direction: column; gap: 2px; margin: 2px 0 8px; }
-.amwin { display: flex; align-items: center; border-radius: 9px; }
-.amwin.on { background: rgba(255, 255, 255, .1); }
-.amwin:hover { background: rgba(255, 255, 255, .08); }
-.amtitle { flex: 1; min-width: 0; text-align: left; padding: 7px 9px; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.amtitle small { opacity: .55; }
-.amacts { display: flex; flex-direction: column; gap: 2px; border-top: 1px solid rgba(255, 255, 255, .12); padding-top: 6px; }
-.amacts button { text-align: left; padding: 7px 9px; border: 0; border-radius: 9px; background: none; color: inherit; font: inherit; cursor: pointer; }
-.amacts button:hover { background: rgba(255, 255, 255, .1); }
+/* Right-click menus: an app on the dock (.appmenu) and, inside Start, an app or Power (.ctx) */
+.glyph { display: grid; place-items: center; border-radius: 8px; background: rgba(255, 255, 255, .14); font-weight: 600; }
+.ico { flex: none; opacity: .8; }
+.mi { display: flex; align-items: center; gap: 11px; width: 100%; min-height: 32px; padding: 6px 10px; border: 0; border-radius: 8px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; white-space: nowrap; }
+.mi:hover, .mi:focus-visible { background: rgba(255, 255, 255, .13); outline: none; }
+.mi:hover .ico, .mi:focus-visible .ico { opacity: 1; }
+.mi.danger { color: #ff8a80; }
+.mi.danger:hover, .mi.danger:focus-visible { background: #c42b1c; color: #fff; }
+.ctx hr, .amacts hr { width: auto; height: 1px; margin: 4px 8px; border: 0; background: rgba(255, 255, 255, .12); }
+.ctxback { position: fixed; inset: 0; z-index: 4; }
+.ctx { position: absolute; z-index: 5; display: flex; flex-direction: column; min-width: 190px; padding: 5px; border-radius: 12px; background: var(--bg); border: 1px solid rgba(255, 255, 255, .2); box-shadow: 0 12px 32px rgba(0, 0, 0, .55), 0 2px 6px rgba(0, 0, 0, .35); outline: none; }
+.mhead { display: flex; align-items: center; gap: 9px; margin-bottom: 4px; padding: 5px 10px 9px; border-bottom: 1px solid rgba(255, 255, 255, .12); max-width: 260px; }
+.mhead img, .mhead .glyph { width: 22px; height: 22px; flex: none; }
+.mhead b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.stctx { width: 228px; }
+.ctxsrc { background: rgba(255, 255, 255, .13); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .2); }
+.appmenu { outline: none; }
+.appmenu header { padding: 10px 14px; gap: 11px; }
+.appmenu header img, .appmenu header .glyph { width: 28px; height: 28px; flex: none; }
+.amname { display: flex; flex-direction: column; min-width: 0; }
+.amname b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.amname small { color: var(--ink2); font-size: 11.5px; }
+.amwins { display: flex; flex-direction: column; gap: 2px; padding: 5px; border-bottom: 1px solid var(--line); max-height: 240px; overflow-y: auto; }
+.amwin { display: flex; align-items: center; flex: none; border-radius: 8px; position: relative; }
+.amwin.on { background: rgba(255, 255, 255, .08); }
+.amwin.on::before { content: ""; position: absolute; left: 0; top: 9px; bottom: 9px; width: 3px; border-radius: 2px; background: var(--on); }
+.amwin:hover, .amwin:focus-within { background: rgba(255, 255, 255, .13); }
+.amtitle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 11px; min-height: 32px; padding: 6px 10px; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; outline: none; }
+.amtitle span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.amtitle small { margin-left: auto; color: var(--ink2); font-size: 11px; }
+.amx { flex: none; display: grid; place-items: center; width: 26px; height: 26px; margin-right: 3px; border: 0; border-radius: 6px; background: none; color: inherit; cursor: pointer; }
+.amx:hover, .amx:focus-visible { background: #c42b1c; outline: none; }
+.amacts { display: flex; flex-direction: column; gap: 1px; padding: 5px; }
 
 /* Hover previews: the boxes are filled by the compositor */
 .thumbs { display: flex; gap: 12px; padding: 8px; height: 100%; box-sizing: border-box; }
@@ -559,7 +596,7 @@ body.reordering, body.reordering * { cursor: grabbing !important; user-select: n
 .strow, .sthit { display: flex; align-items: center; gap: 10px; width: 100%; padding: 6px 8px; border: 0; border-radius: 9px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .strow img, .strow .glyph, .sthit img, .sthit .glyph { width: 22px; height: 22px; flex: none; }
 .strow span, .sthl { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.stfile { width: 22px; text-align: center; flex: none; }
+.stfile { width: 22px; display: grid; place-items: center; flex: none; }
 .sthits { display: flex; flex-direction: column; gap: 1px; margin-top: 6px; }
 .sthit .sthl { flex: 1; }
 .sthit small { opacity: .5; font-size: 11px; }
@@ -577,11 +614,9 @@ body.reordering, body.reordering * { cursor: grabbing !important; user-select: n
 .stfoot { display: flex; align-items: center; gap: 6px; padding: 9px 12px; border-top: 1px solid var(--line); position: relative; }
 .stuser { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 600; min-width: 0; }
 .stuser i { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-style: normal; background: rgba(255, 255, 255, .16); }
-.stico { width: 32px; height: 32px; border: 0; border-radius: 8px; background: none; color: inherit; font-size: 16px; cursor: pointer; }
+.stico { display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px; background: none; color: inherit; cursor: pointer; }
 .stico:hover, .stico.on { background: rgba(255, 255, 255, .12); }
-.stpower { position: absolute; right: 10px; bottom: 50px; display: flex; flex-direction: column; min-width: 150px; padding: 5px; border-radius: 11px; background: var(--bg); border: 1px solid rgba(255, 255, 255, .14); box-shadow: 0 8px 24px rgba(0, 0, 0, .35); }
-.stpower button { text-align: left; padding: 7px 10px; border: 0; border-radius: 7px; background: none; color: inherit; font: inherit; cursor: pointer; }
-.stpower button:hover { background: rgba(255, 255, 255, .1); }
+.stpower { right: 10px; bottom: 50px; }
 
 /* Everyday flyouts (src/popup/EverydayViews.tsx) */
 .strow.quote .qspark { flex: none; }

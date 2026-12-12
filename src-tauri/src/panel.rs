@@ -78,6 +78,8 @@ fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let me = w.clone();
     w.on_window_event(move |e| match e {
         WindowEvent::Focused(true) => HAD_FOCUS.store(true, Ordering::SeqCst),
+        // Windows resized the panel for a monitor with another scale: back to its own size.
+        WindowEvent::ScaleFactorChanged { .. } => resize(&me),
         WindowEvent::Focused(false) if HAD_FOCUS.swap(false, Ordering::SeqCst) => {
             *BLUR_HIDDEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             #[cfg(windows)]
@@ -90,8 +92,41 @@ fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     Ok(w)
 }
 
+/// The dock window the panel opens beside. Empty = the main dock.
+static ORIGIN: Mutex<String> = Mutex::new(String::new());
+
+/// Settings was asked for from the window `label` (a dock, or a flyout beside one): the panel opens
+/// beside that dock. Anything else (the tray icon, a hotkey) opens it beside the main dock.
+pub fn from(label: &str) {
+    *ORIGIN.lock().unwrap_or_else(|e| e.into_inner()) =
+        crate::popup::dock_for(label).unwrap_or_default();
+}
+
+/// The panel's size for the monitor it is on, where it stands.
+fn resize(w: &WebviewWindow) {
+    let (Ok(p), Ok(Some(m))) = (w.outer_position(), w.current_monitor()) else {
+        return;
+    };
+    let scale = m.scale_factor();
+    let size = (
+        (WIDTH * scale).round() as i32,
+        (HEIGHT * scale).round() as i32,
+    );
+    #[cfg(windows)]
+    if let Ok(h) = w.hwnd() {
+        crate::popup::set_rect(h.0 as isize, (p.x, p.y, size.0, size.1), scale);
+        return;
+    }
+    let _ = w.set_size(tauri::PhysicalSize::new(size.0 as u32, size.1 as u32));
+}
+
 fn position(app: &AppHandle, w: &WebviewWindow) {
-    let Some(dock) = app.get_webview_window("dock") else {
+    let label = std::mem::take(&mut *ORIGIN.lock().unwrap_or_else(|e| e.into_inner()));
+    let Some(dock) = (!label.is_empty())
+        .then(|| app.get_webview_window(&label))
+        .flatten()
+        .or_else(|| app.get_webview_window("dock"))
+    else {
         return;
     };
     let (Ok(p), Ok(s), Ok(Some(m))) = (
@@ -104,13 +139,24 @@ fn position(app: &AppHandle, w: &WebviewWindow) {
     let scale = m.scale_factor();
     let (mp, ms) = (m.position(), m.size());
     let edge = crate::settings::load().edge;
+    let size = (
+        (WIDTH * scale).round() as i32,
+        (HEIGHT * scale).round() as i32,
+    );
     let (x, y) = place(
         (p.x, p.y, p.x + s.width as i32, p.y + s.height as i32),
         (mp.x, mp.y, mp.x + ms.width as i32, mp.y + ms.height as i32),
-        ((WIDTH * scale) as i32, (HEIGHT * scale) as i32),
+        size,
         (8.0 * scale) as i32,
         edge,
     );
+    // Size and place together, for that monitor's scale: the panel's size was left to Windows
+    // before, which got it wrong for one opening after the panel changed monitors.
+    #[cfg(windows)]
+    if let Ok(h) = w.hwnd() {
+        crate::popup::set_rect(h.0 as isize, (x, y, size.0, size.1), scale);
+        return;
+    }
     let _ = w.set_position(PhysicalPosition::new(x, y));
 }
 

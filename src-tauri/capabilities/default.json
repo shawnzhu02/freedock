@@ -4,6 +4,7 @@
   "description": "The dock and its popup windows",
   "windows": [
     "dock",
+    "dock-*",
     "settings",
     "ask"
   ],

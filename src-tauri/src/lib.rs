@@ -108,9 +108,113 @@ fn save_settings(
     Ok(())
 }
 
+/// A monitor came or went, or the settings changed: open or close the extra docks to match.
+pub fn docks_changed() {
+    #[cfg(windows)]
+    if let Some(app) = APP.get() {
+        sync_docks(app);
+    }
+}
+
+/// One extra dock per other monitor while "every display" is on, none otherwise. The work runs on
+/// its own thread: building a window inside a command or a window procedure stalls on Windows.
+#[cfg(windows)]
+fn sync_docks(app: &tauri::AppHandle) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // The usual case, one dock and the setting off: nothing to open or close (this runs on every
+    // settings preview, so it must cost nothing then).
+    if appbar::with_settings(|_, s| s.all_monitors) != Some(true) && appbar::extras().is_empty() {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((want, all)) = appbar::with_settings(|_, s| (s.monitor.clone(), s.all_monitors))
+        else {
+            return;
+        };
+        let wanted: Vec<(String, String)> =
+            appbar::extra_monitors(&appbar::win::monitors(), &want, all)
+                .into_iter()
+                .map(|device| (appbar::extra_label(&device), device))
+                .collect();
+        for label in appbar::extras() {
+            if wanted.iter().any(|(l, _)| *l == label) {
+                continue;
+            }
+            // Its monitor is gone, or the setting went off.
+            let (a, l) = (app.clone(), label.clone());
+            let _ = app.run_on_main_thread(move || {
+                appbar::unregister_extra(&l);
+                if let Some(w) = a.get_webview_window(&l) {
+                    let _ = w.destroy();
+                }
+            });
+        }
+        let have = appbar::extras();
+        for (label, device) in wanted {
+            if have.contains(&label) {
+                continue;
+            }
+            // A window left over from a failed start: build it again.
+            if let Some(w) = app.get_webview_window(&label) {
+                let _ = w.destroy();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let built = tauri::WebviewWindowBuilder::new(
+                &app,
+                &label,
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .title("freedock")
+            .inner_size(900.0, 56.0)
+            .transparent(true)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .shadow(false)
+            .focused(false)
+            .visible(false)
+            .build();
+            let w = match built {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("extra dock {label}: {e}");
+                    continue;
+                }
+            };
+            // The AppBar hooks must be set on the thread that owns the window.
+            let _ = app.run_on_main_thread(move || {
+                if let Ok(h) = w.hwnd() {
+                    appbar::register_extra(h.0 as isize, &label, &device);
+                    let _ = w.show();
+                }
+            });
+        }
+    });
+}
+
+/// Every dock window: the main one and the extra ones.
+fn dock_windows(app: &tauri::AppHandle) -> Vec<tauri::WebviewWindow> {
+    app.webview_windows()
+        .into_iter()
+        .filter(|(l, _)| is_dock(l))
+        .map(|(_, w)| w)
+        .collect()
+}
+
+/// A dock window's label: "dock", or "dock-DISPLAY2" for an extra one.
+pub fn is_dock(label: &str) -> bool {
+    label == "dock" || label.starts_with("dock-")
+}
+
 fn apply_settings(app: &tauri::AppHandle, settings: &settings::Settings) {
     #[cfg(windows)]
-    appbar::update_settings(settings.clone());
+    {
+        appbar::update_settings(settings.clone());
+        sync_docks(app);
+    }
     hotkeys::apply(app, settings);
     keyhook::apply(app, settings.win_opens_start, settings.win_number_keys);
     let _ = app.emit("settings-changed", settings);
@@ -297,7 +401,14 @@ fn pick_mood(app: &tauri::AppHandle, n: usize) {
 
 /// Open the agents' popup in a mode ("ask", "claude", "agent", ...), centred on `anchor` (dock px along its edge).
 #[tauri::command]
-fn popup_open(app: tauri::AppHandle, mode: String, anchor: Option<f64>, arg: Option<String>) {
+fn popup_open(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    mode: String,
+    anchor: Option<f64>,
+    arg: Option<String>,
+) {
+    popup::from(window.label());
     popup::toggle(&app, &mode, arg.unwrap_or_default(), anchor);
 }
 
@@ -397,6 +508,16 @@ fn snip_preview() -> Option<String> {
 #[tauri::command]
 fn snip_clear() {
     snip::clear();
+}
+
+/// Quick Ask's model picker: save the choice; the next `ask::ensure` restarts Claude with it.
+#[tauri::command]
+fn ask_set_model(model: String) -> Result<(), String> {
+    let mut s = settings::load();
+    s.ask_model = ask::clean_model(&model).to_string();
+    settings::save(&s).map_err(|e| e.to_string())?;
+    ask::reset();
+    Ok(())
 }
 
 /// Quick Ask: end this conversation; the next question starts fresh.
@@ -555,6 +676,72 @@ async fn photo_frame(folder: String, n: u64, size: i32) -> Option<Photo> {
     .flatten()
 }
 
+/// A picture of the user's own for the glass (Settings > Look > Background picture), as a data URL.
+/// `name` is a file this app saved in the settings folder; anything else reads nothing.
+#[tauri::command]
+async fn backdrop(name: String) -> Option<String> {
+    use base64::Engine;
+    if !settings::backdrop_name(&name) {
+        return None;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = std::fs::read(settings::dir().join(&name)).ok()?;
+        let kind = if name.ends_with(".png") { "png" } else { "jpeg" };
+        Some(format!("data:image/{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Save a picture the panel read and shrank (a JPEG or PNG data URL, at most 12 MB) into the
+/// settings folder; returns its file name, which goes in `Settings::glass_image`.
+#[tauri::command]
+async fn backdrop_save(data: String) -> Result<String, String> {
+    use base64::Engine;
+    let (ext, body) = if let Some(b) = data.strip_prefix("data:image/jpeg;base64,") {
+        ("jpg", b)
+    } else if let Some(b) = data.strip_prefix("data:image/png;base64,") {
+        ("png", b)
+    } else {
+        return Err("not a JPEG or PNG picture".into());
+    };
+    if body.len() > 16_000_000 {
+        return Err("the picture is too large".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(body).map_err(|e| e.to_string())?;
+    let jpeg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+    let png = bytes.starts_with(&[0x89, b'P', b'N', b'G']);
+    if (ext == "jpg" && !jpeg) || (ext == "png" && !png) {
+        return Err("not a JPEG or PNG picture".into());
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let name = format!("backdrop-{stamp}.{ext}");
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = settings::dir();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(&name), bytes).map_err(|e| e.to_string())?;
+        Ok(name)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Remove pictures saved for the glass that nothing uses any more: every one but those in `keep`
+/// (the picture in use and the ones saved themes point at).
+#[tauri::command]
+fn backdrop_prune(keep: Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(settings::dir()) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if settings::backdrop_name(&name) && !keep.contains(&name) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// The Shortcuts widget's items, with %VARIABLES% filled in.
 #[tauri::command]
 fn shortcuts_list(spec: String) -> Vec<feeds::Shortcut> {
@@ -590,9 +777,13 @@ fn set_edit_mode(app: &tauri::AppHandle, on: bool) {
 /// The pointer went down on the dock in move mode (or with Alt held): follow it until release, then
 /// land on the nearest edge and save.
 #[tauri::command]
-fn drag_begin(app: tauri::AppHandle) {
+fn drag_begin(app: tauri::AppHandle, window: tauri::WebviewWindow) {
     #[cfg(windows)]
-    appbar::drag(move |edge, offset, monitor| {
+    let Ok(h) = window.hwnd() else { return };
+    #[cfg(not(windows))]
+    let _ = &window;
+    #[cfg(windows)]
+    appbar::drag(h.0 as isize, move |edge, offset, monitor| {
         let mut s = settings::load();
         s.edge = edge;
         s.offset = offset;
@@ -636,7 +827,8 @@ fn monitors_list() -> Vec<MonitorInfo> {
 }
 
 #[tauri::command]
-fn open_settings(app: tauri::AppHandle, at: Option<String>) {
+fn open_settings(app: tauri::AppHandle, window: tauri::WebviewWindow, at: Option<String>) {
+    panel::from(window.label());
     if let Some(at) = at {
         *SETTINGS_GOTO.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
         let _ = app.emit_to(panel::LABEL, "settings-goto", ());
@@ -663,7 +855,7 @@ fn close_settings(app: tauri::AppHandle) {
 
 #[tauri::command]
 fn reload_dock(app: tauri::AppHandle) {
-    if let Some(w) = app.get_webview_window("dock") {
+    for w in dock_windows(&app) {
         let _ = w.eval("location.reload()");
     }
 }
@@ -904,9 +1096,13 @@ mod hotkeys {
 
 /// The UI's tiles need this many logical px: the pill resizes to hug them.
 #[tauri::command]
-fn dock_fit(width: u32) {
+fn dock_fit(window: tauri::WebviewWindow, width: u32) {
     #[cfg(windows)]
-    appbar::fit_content(width);
+    if let Ok(h) = window.hwnd() {
+        appbar::fit_content(h.0 as isize, width);
+    }
+    #[cfg(not(windows))]
+    let _ = (window, width);
 }
 
 /// Windows' own shortcuts behind the small shell buttons: "desktop" (Win+D, show the desktop and back),
@@ -978,11 +1174,14 @@ fn glass_snap_save(data: String, window: Option<String>) -> Result<String, Strin
 
 /// Whether the dock is showing (or tucked into its handle).
 #[tauri::command]
-fn dock_visible() -> bool {
+fn dock_visible(window: tauri::WebviewWindow) -> bool {
     #[cfg(windows)]
-    return visibility::win::shown();
+    return visibility::win::shown_for(window.label());
     #[cfg(not(windows))]
-    true
+    {
+        let _ = window;
+        true
+    }
 }
 
 /// Background apps' tray icons (the taskbar is hidden, so the dock shows them).
@@ -1762,7 +1961,12 @@ fn order_pins(keys: Vec<String>) -> Result<(), String> {
 
 /// Hover previews for an app (after the pointer rests on its icon).
 #[tauri::command]
-async fn preview_open(app: tauri::AppHandle, key: String, anchor: Option<f64>) {
+async fn preview_open(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    key: String,
+    anchor: Option<f64>,
+) {
     #[cfg(windows)]
     {
         let n = tauri::async_runtime::spawn_blocking({
@@ -1777,6 +1981,7 @@ async fn preview_open(app: tauri::AppHandle, key: String, anchor: Option<f64>) {
         })
         .await
         .unwrap_or(0);
+        popup::from(window.label());
         popup::preview(&app, key, n, anchor);
     }
     #[cfg(not(windows))]
@@ -1924,6 +2129,9 @@ pub fn run() {
             fx_rates,
             news_headlines,
             photo_frame,
+            backdrop,
+            backdrop_save,
+            backdrop_prune,
             shortcuts_list,
             shortcut_open,
             start_apps,
@@ -1953,6 +2161,7 @@ pub fn run() {
             popup_state,
             ask_send,
             ask_reset,
+            ask_set_model,
             claude_projects,
             claude_launch,
             agenda_today,
@@ -2063,6 +2272,8 @@ pub fn run() {
             #[cfg(windows)]
             appbar::register(dock.hwnd()?.0 as isize, settings::load());
             dock.show()?;
+            #[cfg(windows)]
+            sync_docks(app.handle());
             let boot = settings::load();
             hotkeys::apply(app.handle(), &boot);
             keyhook::apply(app.handle(), boot.win_opens_start, boot.win_number_keys);
@@ -2138,7 +2349,7 @@ pub fn run() {
                         let _ = cycle_mood(app.clone(), 1);
                     }
                     "reload" => {
-                        if let Some(w) = app.get_webview_window("dock") {
+                        for w in dock_windows(app) {
                             let _ = w.eval("location.reload()");
                         }
                     }

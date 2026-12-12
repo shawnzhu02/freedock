@@ -133,29 +133,77 @@ pub type Monitor = (String, Rect, bool);
 
 /// The monitor named `want` (a device name such as `\\.\DISPLAY2`), else the main one, else any.
 pub fn pick_monitor(list: &[Monitor], want: &str) -> Option<Rect> {
+    pick(list, want).map(|m| m.1)
+}
+
+fn pick<'a>(list: &'a [Monitor], want: &str) -> Option<&'a Monitor> {
     list.iter()
         .find(|m| !want.is_empty() && m.0 == want)
         .or_else(|| list.iter().find(|m| m.2))
         .or_else(|| list.first())
-        .map(|m| m.1)
 }
 
+/// The window label of the extra dock on the monitor `device` (`\\.\DISPLAY2` gives `dock-DISPLAY2`).
+pub fn extra_label(device: &str) -> String {
+    let name: String = device
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    format!("dock-{name}")
+}
+
+/// The monitors that get an extra dock: with `all` set, every one except the main dock's (`want`).
+pub fn extra_monitors(list: &[Monitor], want: &str, all: bool) -> Vec<String> {
+    if !all {
+        return vec![];
+    }
+    let main = pick(list, want).map(|m| m.0.clone());
+    list.iter()
+        .filter(|m| Some(&m.0) != main.as_ref())
+        .map(|m| m.0.clone())
+        .collect()
+}
+
+/// The main dock's window and the current settings.
 pub fn with_settings<R>(f: impl FnOnce(isize, &Settings) -> R) -> Option<R> {
     DOCK.lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .map(|d| f(d.hwnd, &d.settings))
+        .and_then(|d| d.list.first().map(|m| f(m.hwnd, &d.settings)))
 }
 
-/// What the window procedure needs to lay the dock out again after a display or DPI change.
+/// Every dock window (the main one first): its handle and its window label.
+pub fn handles() -> Vec<(isize, String)> {
+    DOCK.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|d| d.list.iter().map(|m| (m.hwnd, m.label.clone())).collect())
+        .unwrap_or_default()
+}
+
+/// The labels of the extra docks (one per other monitor when the dock shows on every display).
+pub fn extras() -> Vec<String> {
+    handles().into_iter().skip(1).map(|(_, l)| l).collect()
+}
+
+/// One dock window.
 struct Dock {
     hwnd: isize,
-    settings: Settings,
+    label: String,
+    /// The monitor an extra dock is pinned to; None for the main dock, which follows the settings.
+    monitor: Option<String>,
     /// The width the UI's tiles need, in logical px (pill only).
     content: Option<u32>,
 }
 
-static DOCK: Mutex<Option<Dock>> = Mutex::new(None);
+/// What the window procedure needs to lay the docks out again after a display or DPI change.
+struct Docks {
+    settings: Settings,
+    /// The main dock first, then the extra ones.
+    list: Vec<Dock>,
+}
+
+static DOCK: Mutex<Option<Docks>> = Mutex::new(None);
 /// The dock is being dragged: layout() leaves it where the pointer has it.
 static DRAGGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -168,7 +216,7 @@ pub mod win {
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
         MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
     };
-    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::Shell::{
         ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_ACTIVATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
         ABM_SETPOS, ABM_WINDOWPOSCHANGED, ABN_FULLSCREENAPP, ABN_POSCHANGED, APPBARDATA,
@@ -269,31 +317,71 @@ pub mod win {
         out
     }
 
-    /// The monitor the settings put the dock on (the main one if that monitor is gone).
-    fn dock_monitor(s: &Settings) -> Rect {
-        pick_monitor(&monitors(), &s.monitor).unwrap_or_else(primary_monitor)
-    }
-
-    /// Reserve the strip and move the window into it. Called at start and on every display change.
+    /// Reserve the strips and move the windows into them. Called at start and on every display change.
     pub fn layout() {
         // Copied out of the lock first: SetWindowPos sends messages that can land back in here.
         static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         use std::sync::atomic::Ordering::SeqCst;
-        let Some((raw, s, content)) = DOCK
+        let Some((s, docks)) = DOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(|d| (d.hwnd, d.settings.clone(), d.content))
+            .map(|d| {
+                (
+                    d.settings.clone(),
+                    d.list
+                        .iter()
+                        .map(|m| (m.hwnd, m.monitor.clone(), m.content))
+                        .collect::<Vec<_>>(),
+                )
+            })
         else {
             return;
         };
         if DRAGGING.load(SeqCst) || BUSY.swap(true, SeqCst) {
             return;
         }
+        let all = monitors();
+        for (raw, monitor, content) in docks {
+            let mon = match &monitor {
+                None => pick_monitor(&all, &s.monitor).unwrap_or_else(primary_monitor),
+                // An extra dock whose monitor is gone stays put until it is closed.
+                Some(name) => match all.iter().find(|m| &m.0 == name) {
+                    Some(m) => m.1,
+                    None => continue,
+                },
+            };
+            lay(raw, &s, content, mon);
+        }
+        BUSY.store(false, SeqCst);
+        crate::notify("geometry-changed");
+    }
+
+    /// The DPI of the monitor at `mon` (96 = 100%).
+    fn monitor_dpi(mon: Rect) -> Option<u32> {
+        let mid = POINT {
+            x: (mon.left + mon.right) / 2,
+            y: (mon.top + mon.bottom) / 2,
+        };
+        let (mut x, mut y) = (0u32, 0u32);
+        unsafe {
+            let m = MonitorFromPoint(mid, MONITOR_DEFAULTTONEAREST);
+            GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y).ok()?;
+        }
+        (x > 0).then_some(x)
+    }
+
+    /// One dock: reserve its strip on `mon` and move its window there.
+    fn lay(raw: isize, s: &Settings, content: Option<u32>, mon: Rect) {
         let h = hwnd(raw);
-        let scale = unsafe { GetDpiForWindow(h) }.max(96) as f64 / 96.0;
+        // The scale of the monitor the dock is going to, not of the one its window is on now: a dock
+        // that moves to a monitor with another scale would get the old monitor's thickness.
+        let scale = monitor_dpi(mon)
+            .unwrap_or_else(|| unsafe { GetDpiForWindow(h) })
+            .max(96) as f64
+            / 96.0;
         let px = |v: u32| (v as f64 * scale).round() as i32;
-        let want = strip(dock_monitor(&s), s.edge, px(s.height), px(s.margin));
+        let want = strip(mon, s.edge, px(s.height), px(s.margin));
         let mut d = data(h);
         d.uEdge = match s.edge {
             Edge::Top => ABE_TOP,
@@ -301,7 +389,7 @@ pub mod win {
             Edge::Left => ABE_LEFT,
             Edge::Right => ABE_RIGHT,
         };
-        let got = if reserves(&s) {
+        let got = if reserves(s) {
             d.rc = RECT {
                 left: want.left,
                 top: want.top,
@@ -365,19 +453,28 @@ pub mod win {
             content.map(px),
             s.offset,
         );
-        unsafe {
-            let _ = SetWindowPos(
-                h,
-                Some(HWND_TOPMOST),
-                r.left,
-                r.top,
-                r.width(),
-                r.height(),
-                SWP_NOACTIVATE,
-            );
+        // Twice at most: when this move takes the window to a monitor with another scale, Windows
+        // resizes it during the call (and `layout` is busy then, so it can't put it right).
+        for _ in 0..2 {
+            unsafe {
+                let _ = SetWindowPos(
+                    h,
+                    Some(HWND_TOPMOST),
+                    r.left,
+                    r.top,
+                    r.width(),
+                    r.height(),
+                    SWP_NOACTIVATE,
+                );
+                let mut now = RECT::default();
+                if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut now).is_ok()
+                    && (now.left, now.top, now.right, now.bottom)
+                        == (r.left, r.top, r.right, r.bottom)
+                {
+                    break;
+                }
+            }
         }
-        BUSY.store(false, SeqCst);
-        crate::notify("geometry-changed");
     }
 
     unsafe extern "system" fn subclass(
@@ -447,7 +544,20 @@ pub mod win {
             WM_SETTINGCHANGE if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 => {
                 crate::notify("wallpaper-changed")
             }
-            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => layout(),
+            WM_DISPLAYCHANGE => {
+                layout();
+                // A monitor came or went: the extra docks follow.
+                crate::docks_changed();
+            }
+            // The scale changed (the dock crossed to another monitor, or the user changed it).
+            // Tauri's own handler resizes the window to the size Windows suggests, so it runs first
+            // and the dock's layout after it: the other way round, the suggested size won.
+            WM_DPICHANGED => {
+                let r = unsafe { DefSubclassProc(h, msg, wp, lp) };
+                layout();
+                return r;
+            }
+            WM_SETTINGCHANGE => layout(),
             WM_ACTIVATE => unsafe {
                 let mut d = data(h);
                 SHAppBarMessage(ABM_ACTIVATE, &mut d);
@@ -461,8 +571,8 @@ pub mod win {
         unsafe { DefSubclassProc(h, msg, wp, lp) }
     }
 
-    pub fn register(raw: isize, settings: Settings) {
-        let h = hwnd(raw);
+    /// Make a window an AppBar that never takes focus. Must run on the thread that owns the window.
+    fn attach(h: HWND) {
         unsafe {
             // Never takes focus from the window the user is typing in, and never shows in Alt-Tab.
             let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
@@ -475,28 +585,79 @@ pub mod win {
             d.uCallbackMessage = callback_msg();
             SHAppBarMessage(ABM_NEW, &mut d);
             let _ = SetWindowSubclass(h, Some(subclass), 1, 0);
+        }
+    }
+
+    pub fn register(raw: isize, settings: Settings) {
+        let h = hwnd(raw);
+        attach(h);
+        unsafe {
+            // Only the main dock listens for window events; one listener is enough.
             let _ = RegisterShellHookWindow(h);
         }
-        *DOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Dock {
-            hwnd: raw,
+        *DOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Docks {
             settings,
-            content: None,
+            list: vec![Dock {
+                hwnd: raw,
+                label: "dock".into(),
+                monitor: None,
+                content: None,
+            }],
         });
         layout();
         crate::taskbar::win::refresh();
     }
 
+    /// Another dock window, pinned to the monitor `device`. Must run on the thread that owns the window.
+    pub fn register_extra(raw: isize, label: &str, device: &str) {
+        attach(hwnd(raw));
+        {
+            let mut g = DOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(d) = g.as_mut() else { return };
+            d.list.retain(|m| m.label != label);
+            d.list.push(Dock {
+                hwnd: raw,
+                label: label.into(),
+                monitor: Some(device.into()),
+                content: None,
+            });
+        }
+        layout();
+        crate::taskbar::win::refresh();
+    }
+
+    /// An extra dock is going away: give its strip back.
+    pub fn unregister_extra(label: &str) {
+        let gone = {
+            let mut g = DOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(d) = g.as_mut() else { return };
+            match d
+                .list
+                .iter()
+                .position(|m| m.label == label && m.monitor.is_some())
+            {
+                Some(i) => d.list.remove(i),
+                None => return,
+            }
+        };
+        let mut d = data(hwnd(gone.hwnd));
+        unsafe { SHAppBarMessage(ABM_REMOVE, &mut d) };
+        crate::taskbar::win::refresh();
+    }
+
     /// Follow the pointer with the dock while the left button is held, then land on the nearest edge.
     /// Runs on its own thread; `done` gets the new edge and offset.
-    pub fn drag(done: impl FnOnce(Edge, f64, Option<String>) + Send + 'static) {
+    pub fn drag(raw: isize, done: impl FnOnce(Edge, f64, Option<String>) + Send + 'static) {
         use std::sync::atomic::Ordering::SeqCst;
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MENU};
         use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, SWP_NOSIZE};
-        let Some(raw) = DOCK
+        // An extra dock keeps its monitor: dragging it only changes the edge and the place along it.
+        let Some(extra) = DOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(|d| d.hwnd)
+            .and_then(|d| d.list.iter().find(|m| m.hwnd == raw))
+            .map(|m| m.monitor.is_some())
         else {
             return;
         };
@@ -569,7 +730,7 @@ pub mod win {
                 let mut g = DOCK.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(d) = g.as_mut() {
                     if d.settings.edge.vertical() != edge.vertical() {
-                        d.content = None;
+                        d.list.iter_mut().for_each(|m| m.content = None);
                     }
                 }
             }
@@ -577,16 +738,23 @@ pub mod win {
             done(
                 edge,
                 offset,
-                under.map(|m| if m.2 { String::new() } else { m.0 }),
+                under
+                    .filter(|_| !extra)
+                    .map(|m| if m.2 { String::new() } else { m.0 }),
             );
         });
     }
 
     /// The UI measured its tiles: resize the pill to fit them (ignored when unchanged).
-    pub fn fit_content(width: u32) {
+    pub fn fit_content(raw: isize, width: u32) {
         {
             let mut g = DOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(d) = g.as_mut() else { return };
+            let Some(d) = g
+                .as_mut()
+                .and_then(|d| d.list.iter_mut().find(|m| m.hwnd == raw))
+            else {
+                return;
+            };
             if d.content == Some(width) {
                 return;
             }
@@ -605,7 +773,7 @@ pub mod win {
             }
             // A full-width bar ignores the measured content; a pill measures again after it re-renders.
             if d.settings.shape != settings.shape {
-                d.content = None;
+                d.list.iter_mut().for_each(|m| m.content = None);
             }
             d.settings = settings;
         }
@@ -616,7 +784,7 @@ pub mod win {
 
     pub fn unregister() {
         let taken = DOCK.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(dock) = taken {
+        for dock in taken.map(|d| d.list).unwrap_or_default() {
             let mut d = data(hwnd(dock.hwnd));
             unsafe { SHAppBarMessage(ABM_REMOVE, &mut d) };
         }
@@ -624,7 +792,9 @@ pub mod win {
 }
 
 #[cfg(windows)]
-pub use win::{drag, fit_content, register, unregister, update_settings};
+pub use win::{
+    drag, fit_content, register, register_extra, unregister, unregister_extra, update_settings,
+};
 
 #[cfg(test)]
 mod tests {
@@ -650,6 +820,32 @@ mod tests {
             "unplugged = main"
         );
         assert_eq!(pick_monitor(&[], "A"), None);
+    }
+
+    #[test]
+    fn every_other_monitor_gets_an_extra_dock() {
+        let r = |x: i32| Rect {
+            left: x,
+            top: 0,
+            right: x + 100,
+            bottom: 100,
+        };
+        let list = vec![
+            ("\\\\.\\DISPLAY1".to_string(), r(0), true),
+            ("\\\\.\\DISPLAY2".to_string(), r(100), false),
+            ("\\\\.\\DISPLAY3".to_string(), r(200), false),
+        ];
+        assert!(extra_monitors(&list, "", false).is_empty(), "off: one dock");
+        assert_eq!(
+            extra_monitors(&list, "", true),
+            vec!["\\\\.\\DISPLAY2", "\\\\.\\DISPLAY3"]
+        );
+        assert_eq!(
+            extra_monitors(&list, "\\\\.\\DISPLAY2", true),
+            vec!["\\\\.\\DISPLAY1", "\\\\.\\DISPLAY3"],
+            "the main dock's monitor is skipped wherever it is"
+        );
+        assert_eq!(extra_label("\\\\.\\DISPLAY2"), "dock-DISPLAY2");
     }
 
     const MON: Rect = Rect {

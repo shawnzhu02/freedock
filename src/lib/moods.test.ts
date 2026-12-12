@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { newMood, ownLook, removeMood, slotKeys } from "./moods.ts";
+import { newMood, ownLook, pasteWidgets, removeMood, slotKeys } from "./moods.ts";
 import type { Settings } from "../settings.ts";
 
 const slot = (id: string) => ({ id, enabled: true, options: null });
@@ -47,4 +47,15 @@ test("the active mood and the last mood can't be removed", () => {
   assert.equal(removeMood(base, "daily"), null);
   assert.deepEqual(removeMood(base, "focus")!.moods!.map((m) => m.id), ["daily"]);
   assert.equal(removeMood({ ...base, moods: [base.moods[0]] } as Settings, "focus"), null);
+});
+
+test("pasting brings widgets and their settings into another mood", () => {
+  const have = [slot("time"), { id: "weather", enabled: false, options: { days: 3 } }, slot("spacer")];
+  const clip = [{ id: "weather", enabled: true, options: { days: 7 } }, slot("cpu"), { id: "spacer", enabled: true, options: { size: 2 } }];
+  const out = pasteWidgets(have, clip, (id) => id === "spacer");
+  assert.deepEqual(out.map((w) => w.id), ["time", "weather", "spacer", "cpu", "spacer"]);
+  assert.deepEqual(out[1], clip[0], "a widget already there takes the copied settings");
+  assert.deepEqual(pasteWidgets(out, clip, (id) => id === "spacer"), out, "pasting twice adds nothing");
+  (out[1].options as { days: number }).days = 1;
+  assert.equal(clip[0].options!.days, 7, "the copy is its own");
 });

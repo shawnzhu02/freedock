@@ -41,3 +41,17 @@ export const patchMood = (s: Settings, id: string, p: Partial<Mood>): Partial<Se
 });
 
 export const activeMood = (s: Settings): Mood | undefined => s.moods.find((m) => m.id === s.active_mood);
+
+/** `clip` (widgets copied from a mood) pasted into `have`. A widget that can only be on the dock
+ *  once takes the copy's settings where it already sits; one that can repeat is added, unless an
+ *  identical one is there. New ones go at the end. */
+export function pasteWidgets(have: WidgetSlot[], clip: WidgetSlot[], repeats: (id: string) => boolean): WidgetSlot[] {
+  const out = [...have];
+  const same = (a: WidgetSlot, b: WidgetSlot) => JSON.stringify(a.options ?? {}) === JSON.stringify(b.options ?? {});
+  for (const w of clip) {
+    const i = out.findIndex((x) => x.id === w.id && (!repeats(w.id) || same(x, w)));
+    if (i < 0) out.push(structuredClone(w));
+    else out[i] = structuredClone(w);
+  }
+  return out;
+}

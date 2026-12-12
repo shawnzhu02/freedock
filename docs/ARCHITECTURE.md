@@ -67,5 +67,24 @@ it by hand.
   when nothing changed. Icons are fetched once per program and cached.
 - Live glass captures the screen behind the dock only when it changes, at 33 to 500 ms per frame
   depending on recent changes; wallpaper glass (the default) costs nothing.
+- The glass is drawn by one shader pass (`src/widgets/Glass.tsx`) and only when something changes
+  (a setting, the window's size or monitor, a new live frame), so its look settings cost nothing
+  while the dock is still.
 - The settings window is created when opened and destroyed a minute after it closes.
+
+## More than one monitor
+
+Monitors can have different scales (100%, 150%...). Rust works in physical pixels and the pages in
+CSS pixels, so every size is worked out for the monitor a window is going to, not the one it is on:
+
+- The flyout is one window that opens beside whichever dock was clicked. When a window crosses to
+  a monitor with another scale, Windows resizes it by the ratio of the two scales. `popup::set_rect`
+  therefore moves it across first and sizes it after, and checks the result; the flyout's size is
+  kept in `WANT` and never read back from the window. The settings panel uses the same call.
+- `appbar::lay` takes the scale from the dock's target monitor, and on a scale change lets Tauri's
+  handler run before laying the dock out again.
+- Pages hear a scale change through `onDprChange` (`src/lib/dpr.ts`): no resize event fires when
+  only the scale changes. The glass redraws, the dock sends its width again, the flyout its height.
+- The self-test (see AGENTS.md) opens flyouts beside every dock in turn and logs `size ok` or
+  `size FAIL` with the numbers; `place ...` lines in `popup.log` show each move.
 - `scripts/perf.ps1` measures the dock's CPU and memory (all its processes) over a time window.

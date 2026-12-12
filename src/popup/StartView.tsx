@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useKept } from "../lib/kept";
 import { invoke } from "@tauri-apps/api/core";
 import { AppIcon } from "../widgets/Apps";
+import { FloatingMenu, Icon, Item } from "./menu";
 import { useSections } from "./Sections";
 import { useReorder } from "../lib/useReorder";
 import { SETTINGS_PAGES, rankName } from "../lib/start";
@@ -35,7 +36,7 @@ export default function StartView({ opened }: { opened: number }) {
   const [files, setFiles] = useKept<FileItem[]>("start.files", []);
   const [q, setQ] = useState("");
   /** Right-click menu on an app, like Windows' Start: open, run as administrator, pin, uninstall. */
-  const [menu, setMenu] = useState<{ app: StartApp; x: number; y: number } | null>(null);
+  const [menu, setMenu] = useState<{ app: StartApp; from: string; x: number; y: number } | null>(null);
   const [sel, setSel] = useState(0);
   const box = useRef<HTMLInputElement>(null);
   const loadInfo = () => invoke<Info>("start_state").then(setInfo).catch(() => {});
@@ -140,12 +141,12 @@ export default function StartView({ opened }: { opened: number }) {
   const appButton = (a: StartApp, cls: string, extra?: Record<string, unknown>) => (
     <button
       key={a.id}
-      className={cls}
+      className={menu?.from === `${cls} ${a.id}` ? `${cls} ctxsrc` : cls}
       title={a.name}
       onClick={() => open(a.id)}
       onContextMenu={(e) => {
         e.preventDefault();
-        setMenu({ app: a, x: Math.min(e.clientX, window.innerWidth - 190), y: Math.min(e.clientY, window.innerHeight - 170) });
+        setMenu({ app: a, from: `${cls} ${a.id}`, x: Math.max(8, Math.min(e.clientX, window.innerWidth - 236)), y: Math.max(8, Math.min(e.clientY, window.innerHeight - 232)) });
       }}
       {...extra}
     >
@@ -186,7 +187,7 @@ export default function StartView({ opened }: { opened: number }) {
                 {recentApps.map((a) => appButton(a, "strow"))}
                 {files.slice(0, 4).map((f) => (
                   <button key={f.path} className="strow" title={f.name} onClick={() => open(f.path)}>
-                    <span className="stfile" aria-hidden="true">{f.dir ? "\u{1F4C1}" : "\u{1F4C4}"}</span>
+                    <span className="stfile"><Icon name={f.dir ? "folder" : "file"} size={18} /></span>
                     <span>{f.name.replace(/\.lnk$/i, "")}</span>
                   </button>
                 ))}
@@ -230,16 +231,22 @@ export default function StartView({ opened }: { opened: number }) {
   };
 
   return (
-    <div className="view start" onClick={() => menu && setMenu(null)}>
+    <div className="view start">
       {menu && (
-        <div className="stpower stctx" role="menu" style={{ left: menu.x, top: menu.y, right: "auto", bottom: "auto" }} onClick={(e) => e.stopPropagation()}>
-          <button role="menuitem" onClick={() => (open(menu.app.id), setMenu(null))}>Open</button>
-          <button role="menuitem" onClick={() => (open(menu.app.id, true), setMenu(null))}>Run as administrator</button>
-          <button role="menuitem" onClick={() => (pin(menu.app.id, !info.pins.includes(menu.app.id)), setMenu(null))}>
+        <FloatingMenu key={`${menu.app.id}-${menu.x}-${menu.y}`} label={menu.app.name} className="stctx" style={{ left: menu.x, top: menu.y }} onClose={() => setMenu(null)}>
+          <div className="mhead">
+            <AppIcon src={menu.app.id} name={menu.app.name} />
+            <b>{menu.app.name}</b>
+          </div>
+          <Item icon="open" onClick={() => (open(menu.app.id), setMenu(null))}>Open</Item>
+          <Item icon="admin" onClick={() => (open(menu.app.id, true), setMenu(null))}>Run as administrator</Item>
+          <hr />
+          <Item icon={info.pins.includes(menu.app.id) ? "unpin" : "pin"} onClick={() => (pin(menu.app.id, !info.pins.includes(menu.app.id)), setMenu(null))}>
             {info.pins.includes(menu.app.id) ? "Unpin from Start" : "Pin to Start"}
-          </button>
-          <button role="menuitem" onClick={() => (open("ms-settings:appsfeatures"), setMenu(null))}>Uninstall</button>
-        </div>
+          </Item>
+          <hr />
+          <Item icon="trash" danger onClick={() => (open("ms-settings:appsfeatures"), setMenu(null))}>Uninstall in Settings</Item>
+        </FloatingMenu>
       )}
       <input
         ref={box}
@@ -277,7 +284,7 @@ export default function StartView({ opened }: { opened: number }) {
                     invoke("start_reveal", { path: h.target }).catch(() => {});
                   }}
                 >
-                  {h.icon ? <AppIcon src={h.icon} name={h.label} /> : <span className="stfile" aria-hidden="true">{h.sub === "Settings" ? "⚙" : h.sub === "Browser" ? "\u{1F310}" : "\u{1F50D}"}</span>}
+                  {h.icon ? <AppIcon src={h.icon} name={h.label} /> : <span className="stfile"><Icon name={h.sub === "Settings" ? "gear" : h.sub === "Browser" ? "globe" : "search"} size={18} /></span>}
                   <span className="sthl">{h.label}</span>
                   <small>{h.sub}</small>
                 </button>
@@ -299,22 +306,23 @@ export default function StartView({ opened }: { opened: number }) {
           Windows Start
         </button>
         <button className="stico" title="Settings" aria-label="Settings" onClick={() => open("ms-settings:")}>
-          {"⚙"}
+          <Icon name="gear" size={17} />
         </button>
         <button className="stico" title="File Explorer" aria-label="File Explorer" onClick={() => invoke("start_open", { target: "shell:AppsFolder\\Microsoft.Windows.Explorer" })}>
-          {"\u{1F4C1}"}
+          <Icon name="folder" size={17} />
         </button>
         <button className={`stico${power ? " on" : ""}`} title="Power" aria-label="Power" onClick={() => (setPower(!power), setSure(""))}>
-          {"⏻"}
+          <Icon name="power" size={17} />
         </button>
         {power && (
-          <div className="stpower" role="menu">
-            <button role="menuitem" onClick={() => act("lock", false)}>Lock</button>
-            <button role="menuitem" onClick={() => act("sleep", false)}>Sleep</button>
-            <button role="menuitem" onClick={() => act("signout", true)}>{sure === "signout" ? "Sign out?" : "Sign out"}</button>
-            <button role="menuitem" onClick={() => act("restart", true)}>{sure === "restart" ? "Restart now?" : "Restart"}</button>
-            <button role="menuitem" onClick={() => act("shutdown", true)}>{sure === "shutdown" ? "Shut down now?" : "Shut down"}</button>
-          </div>
+          <FloatingMenu label="Power" className="stpower" onClose={() => setPower(false)}>
+            <Item icon="lock" onClick={() => act("lock", false)}>Lock</Item>
+            <Item icon="sleep" onClick={() => act("sleep", false)}>Sleep</Item>
+            <hr />
+            <Item icon="signout" danger={sure === "signout"} onClick={() => act("signout", true)}>{sure === "signout" ? "Click again to sign out" : "Sign out"}</Item>
+            <Item icon="restart" danger={sure === "restart"} onClick={() => act("restart", true)}>{sure === "restart" ? "Click again to restart" : "Restart"}</Item>
+            <Item icon="power" danger={sure === "shutdown"} onClick={() => act("shutdown", true)}>{sure === "shutdown" ? "Click again to shut down" : "Shut down"}</Item>
+          </FloatingMenu>
         )}
       </footer>
     </div>

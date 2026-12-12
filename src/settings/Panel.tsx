@@ -14,43 +14,19 @@ import {
   onSettings,
   saveSettings,
   type Settings,
-  type Style,
   type WidgetSlot,
 } from "../settings";
 import { GROUPS, WIDGETS, byId, type OptionField } from "../widgets/registry";
 import { useReorder } from "../lib/useReorder";
 import GlassCard from "../widgets/GlassCard";
-import { activeMood, newMood, ownLook, patchMood } from "../lib/moods";
+import { FONTS, fontDef } from "../lib/fonts";
+import { activeMood, newMood, ownLook, pasteWidgets, patchMood } from "../lib/moods";
 import { composing } from "../lib/ime";
+import { APPLE_PRESET, GLASS_PRESETS, GLASS_STYLES, STYLES, glassLook, themeFrom, themeOn, themeSet } from "../lib/styles";
 
 const TABS = ["Look", "Widgets", "General", "About"] as const;
 type Tab = (typeof TABS)[number];
 
-const STYLES: { id: Style; name: string; swatch: string }[] = [
-  {
-    id: "glass",
-    name: "Liquid glass",
-    swatch:
-      "linear-gradient(135deg, rgba(255,255,255,.55), rgba(255,255,255,.12))",
-  },
-  {
-    id: "tinted",
-    name: "Tinted",
-    swatch: "linear-gradient(135deg, #8fb0ff, #4d6fd8)",
-  },
-  {
-    id: "midnight",
-    name: "Midnight",
-    swatch: "linear-gradient(135deg, #2a3150, #0a0e1e)",
-  },
-  { id: "black", name: "Black", swatch: "#0b0b0d" },
-  { id: "white", name: "White", swatch: "#f7f7f8" },
-  {
-    id: "clear",
-    name: "Clear",
-    swatch: "repeating-conic-gradient(#555 0 25%, #333 0 50%) 0 0 / 10px 10px",
-  },
-];
 const ACCENTS = [
   "#ff453a",
   "#ff9f0a",
@@ -182,7 +158,7 @@ export default function Panel() {
   return (
     <PanelCtx.Provider value={{ s, update, defaults }}>
       <GlassCard
-        className={`panel${s.style === "white" ? " light" : ""}`}
+        className="panel"
         settings={s}
         window="settings"
       >
@@ -212,7 +188,7 @@ export default function Panel() {
           {tab === "Widgets" && (
             <>
               <MoodsBar s={s} update={update} switchMood={switchMood} />
-              <Widgets s={s} update={update} />
+              <Widgets key={s.active_mood} s={s} update={update} />
             </>
           )}
           {tab === "General" && <General s={s} update={update} />}
@@ -408,7 +384,212 @@ function Toggle({
   );
 }
 
+/** The keys the glass presets set, for the section's "back to default". */
+const GLASS_KEYS = [
+  "glass_tint",
+  "glass_blur",
+  "glass_refraction",
+  "glass_depth",
+  "glass_dispersion",
+  "glass_saturation",
+  "glass_shine",
+  "glass_frost",
+] as const satisfies readonly (keyof Settings)[];
+
+/** Remove saved pictures that neither the look on screen nor a saved theme uses. */
+const prunePictures = (image: string, themes: Settings["themes"]) =>
+  invoke("backdrop_prune", {
+    keep: [image, ...themes.map((t) => String(t.set?.glass_image ?? ""))].filter(Boolean),
+  }).catch(() => {});
+
+/** A picture file, shrunk to at most `max` px on its long side, as a JPEG data URL. */
+function shrink(file: File, max = 2560): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const im = new Image();
+    im.onload = () => {
+      URL.revokeObjectURL(url);
+      const k = Math.min(1, max / Math.max(im.naturalWidth, im.naturalHeight));
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(im.naturalWidth * k));
+      c.height = Math.max(1, Math.round(im.naturalHeight * k));
+      const ctx = c.getContext("2d");
+      if (!ctx) return reject(new Error("can't read the picture"));
+      ctx.drawImage(im, 0, 0, c.width, c.height);
+      resolve(c.toDataURL("image/jpeg", 0.9));
+    };
+    im.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("that file isn't a picture"));
+    };
+    im.src = url;
+  });
+}
+
+/** Looks the user saved: one click brings a whole look back. */
+function Themes({ s, update }: TabProps) {
+  const [name, setName] = useState<string | null>(null);
+  const themes = s.themes ?? [];
+  const save = () => {
+    update({ themes: [...themes, themeFrom(s, name ?? "")] });
+    setName(null);
+  };
+  return (
+    <>
+      <h3>My themes</h3>
+      <div className="presets themes" role="group" aria-label="My themes">
+        {themes.map((t) => (
+          <span key={t.id} className={`theme${themeOn(s, t) ? " on" : ""}`}>
+            <button onClick={() => update(themeSet(t))} title="Use this look">
+              {t.name}
+            </button>
+            <button
+              className="del"
+              aria-label={`Delete ${t.name}`}
+              title="Delete"
+              onClick={() => {
+                const left = themes.filter((x) => x.id !== t.id);
+                update({ themes: left });
+                prunePictures(s.glass_image ?? "", left);
+              }}
+            >
+              ×
+            </button>
+          </span>
+        ))}
+        {name === null ? (
+          <button onClick={() => setName("")} title="Save the style, glass, colours and picture as they are now">
+            + Save this look
+          </button>
+        ) : (
+          <span className="theme naming">
+            <input
+              autoFocus
+              value={name}
+              maxLength={40}
+              placeholder="Name"
+              onChange={(e) => setName(e.target.value)}
+              onKeyDown={(e) => {
+                if (composing(e)) return;
+                if (e.key === "Enter") save();
+                if (e.key === "Escape") setName(null);
+              }}
+            />
+            <button onClick={save}>Save</button>
+            <button className="del" aria-label="Cancel" onClick={() => setName(null)}>
+              ×
+            </button>
+          </span>
+        )}
+      </div>
+    </>
+  );
+}
+
+/** A picture of the user's own in the glass, instead of the screen or the wallpaper. */
+function Backdrop({ s, update }: TabProps) {
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const image = s.glass_image ?? "";
+  const pick = async (file: File | undefined) => {
+    if (!file) return;
+    setErr("");
+    setBusy(true);
+    try {
+      const name = await invoke<string>("backdrop_save", { data: await shrink(file) });
+      update({ glass_image: name });
+      prunePictures(name, s.themes ?? []);
+    } catch (e) {
+      setErr(String(e instanceof Error ? e.message : e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Row
+      label="Background picture"
+      k={["glass_image"]}
+      hint={
+        err ||
+        (!GLASS_STYLES.includes(s.style)
+          ? "shows in the glass styles"
+          : image
+            ? "your picture fills the dock and its flyouts"
+            : "any picture of yours, in place of what is behind the dock")
+      }
+    >
+      <div className="tintwell">
+        <label className={`pick${busy ? " busy" : ""}`}>
+          {busy ? "Reading…" : image ? "Change…" : "Choose…"}
+          <input
+            type="file"
+            accept="image/*"
+            hidden
+            disabled={busy}
+            onChange={(e) => {
+              pick(e.target.files?.[0]);
+              e.target.value = "";
+            }}
+          />
+        </label>
+        {image && (
+          <button
+            onClick={() => {
+              update({ glass_image: "" });
+              prunePictures("", s.themes ?? []);
+            }}
+          >
+            Remove
+          </button>
+        )}
+      </div>
+    </Row>
+  );
+}
+
+// What the dock looked like before the Apple preset, for its Undo.
+const BEFORE_APPLE = "freedock.before-apple";
+
+function Apple({ s, update }: TabProps) {
+  const [before, setBefore] = useState<string | null>(() => localStorage.getItem(BEFORE_APPLE));
+  const on = (Object.keys(APPLE_PRESET) as (keyof Settings)[]).every((k) => s[k] === APPLE_PRESET[k]);
+  return (
+    <>
+      <h3>Presets</h3>
+      <div className="presets" role="group" aria-label="Presets">
+        <button
+          className={on ? "on" : ""}
+          title="Floating frosted pill, bigger bare icons"
+          onClick={() => {
+            if (on) return;
+            const was = JSON.stringify(Object.fromEntries(Object.keys(APPLE_PRESET).map((k) => [k, s[k as keyof Settings]])));
+            localStorage.setItem(BEFORE_APPLE, was);
+            setBefore(was);
+            update(APPLE_PRESET);
+          }}
+        >
+          Apple
+        </button>
+        {before && (
+          <button
+            title="Back to how the dock looked before the preset"
+            onClick={() => {
+              update(JSON.parse(before) as Partial<Settings>);
+              localStorage.removeItem(BEFORE_APPLE);
+              setBefore(null);
+            }}
+          >
+            Undo preset
+          </button>
+        )}
+      </div>
+    </>
+  );
+}
+
 function Look({ s, update }: TabProps) {
+  const isGlass = GLASS_STYLES.includes(s.style);
+  const g = glassLook(s);
   return (
     <>
       <h3 className="with-reset">
@@ -426,7 +607,28 @@ function Look({ s, update }: TabProps) {
           </button>
         ))}
       </div>
+      <Apple s={s} update={update} />
+      <Themes s={s} update={update} />
+      <Backdrop s={s} update={update} />
+      <h3 className="with-reset">
+        Font <Reset k={["font"]} />
+      </h3>
+      <div className="styles" role="group" aria-label="Font">
+        {FONTS.map((f) => (
+          <button
+            key={f.id}
+            className={`style${fontDef(s.font).id === f.id ? " on" : ""}`}
+            style={{ fontFamily: f.family }}
+            onClick={() => update({ font: f.id })}
+          >
+            {f.name}
+          </button>
+        ))}
+      </div>
       <h3>Bar</h3>
+      <Row label="Tile backgrounds" k={["tile_fill"]} hint="a box behind each widget; off is cleaner">
+        <Toggle on={s.tile_fill !== false} onChange={(tile_fill) => update({ tile_fill })} />
+      </Row>
       <Row label="Shape" k={["shape"]}>
         <Seg
           value={s.shape}
@@ -554,7 +756,33 @@ function Look({ s, update }: TabProps) {
           <option value="off">Off</option>
         </select>
       </Row>
-      <h3>Glass</h3>
+      <h3 className="with-reset">
+        Glass <Reset k={[...GLASS_KEYS, "glass_color"]} />
+      </h3>
+      {!isGlass && (
+        <p className="hint">
+          These apply to the glass styles (Liquid glass, Tinted, Midnight, Frost,
+          Smoke, Accent).
+        </p>
+      )}
+      <div className="presets" role="group" aria-label="Glass presets">
+        {GLASS_PRESETS.map((p) => (
+          <button
+            key={p.name}
+            title={p.hint}
+            className={
+              Object.entries(p.set).every(
+                ([k, v]) => (s as Record<string, unknown>)[k] === v,
+              )
+                ? "on"
+                : ""
+            }
+            onClick={() => update(p.set)}
+          >
+            {p.name}
+          </button>
+        ))}
+      </div>
       <Row
         label="Live glass"
         k={["glass_live"]}
@@ -587,6 +815,89 @@ function Look({ s, update }: TabProps) {
           unit="px"
           onChange={(glass_blur) => update({ glass_blur })}
         />
+      </Row>
+      <Row
+        label="Refraction"
+        hint="how much the rim bends what is behind it"
+        k={["glass_refraction"]}
+      >
+        <Slider
+          value={g.refraction}
+          min={0}
+          max={2}
+          step={0.05}
+          onChange={(glass_refraction) => update({ glass_refraction })}
+        />
+      </Row>
+      <Row label="Thickness" hint="how wide the rim is" k={["glass_depth"]}>
+        <Slider
+          value={g.depth}
+          min={8}
+          max={40}
+          step={1}
+          unit="px"
+          onChange={(glass_depth) => update({ glass_depth })}
+        />
+      </Row>
+      <Row
+        label="Colour split"
+        hint="rainbow fringe at the rim"
+        k={["glass_dispersion"]}
+      >
+        <Slider
+          value={g.dispersion}
+          min={0}
+          max={1}
+          step={0.05}
+          onChange={(glass_dispersion) => update({ glass_dispersion })}
+        />
+      </Row>
+      <Row label="Vividness" k={["glass_saturation"]}>
+        <Slider
+          value={g.saturation}
+          min={0.6}
+          max={2}
+          step={0.05}
+          onChange={(glass_saturation) => update({ glass_saturation })}
+        />
+      </Row>
+      <Row label="Shine" hint="light on the rim" k={["glass_shine"]}>
+        <Slider
+          value={g.shine}
+          min={0}
+          max={2}
+          step={0.05}
+          onChange={(glass_shine) => update({ glass_shine })}
+        />
+      </Row>
+      <Row label="Frost" hint="grain, like sandblasted glass" k={["glass_frost"]}>
+        <Slider
+          value={g.frost}
+          min={0}
+          max={1}
+          step={0.05}
+          onChange={(glass_frost) => update({ glass_frost })}
+        />
+      </Row>
+      <Row
+        label="Glass colour"
+        hint={g.color ? "your own" : "the style's own"}
+        k={["glass_color"]}
+      >
+        <div className="tintwell">
+          <button
+            className={g.color ? "" : "on"}
+            onClick={() => update({ glass_color: "" })}
+          >
+            Style's
+          </button>
+          <input
+            type="color"
+            value={g.color || s.accent}
+            onChange={(e) => update({ glass_color: e.target.value })}
+            title="Tint the glass with any colour"
+          />
+        </div>
       </Row>
       <Row label="Accent" k={["accent"]}>
         <div className="accents">
@@ -630,7 +941,16 @@ function Look({ s, update }: TabProps) {
   );
 }
 
+// Widgets copied from a mood, kept outside the list so they survive switching moods and tabs.
+let copied: WidgetSlot[] = [];
+
 function Widgets({ s, update }: TabProps) {
+  const [clip, setClip] = useState(copied);
+  const copy = (slots: WidgetSlot[]) => {
+    copied = structuredClone(slots);
+    setClip(copied);
+  };
+  const clipName = clip.length === 1 ? (byId(clip[0].id)?.name ?? clip[0].id) : `${clip.length} widgets`;
   const [open, setOpen] = useState<number | null>(null);
   const [adding, setAdding] = useState(false);
   const [find, setFind] = useState("");
@@ -649,8 +969,24 @@ function Widgets({ s, update }: TabProps) {
   return (
     <>
       <p className="hint">
-        Drag to reorder. Changes show on the dock right away.
+        Drag to reorder. Changes show on the dock right away. To reuse widgets and their settings in another
+        mood, copy them, pick that mood above and paste.
       </p>
+      <div className="clipbar">
+        <button className="move" onClick={() => copy(s.widgets)}>
+          Copy all
+        </button>
+        {clip.length > 0 && (
+          <>
+            <button className="move" onClick={() => setWidgets(pasteWidgets(s.widgets, clip, (id) => !!byId(id)?.multi))}>
+              Paste {clipName}
+            </button>
+            <span className="hint" role="status">
+              Copied {clipName}
+            </span>
+          </>
+        )}
+      </div>
       <ul className="wlist">
         {s.widgets.map((slot, i) => {
           const def = byId(slot.id);
@@ -678,6 +1014,14 @@ function Widgets({ s, update }: TabProps) {
                     ⚙
                   </button>
                 )}
+                <button
+                  className="gear"
+                  title="Copy this widget and its settings"
+                  aria-label={`Copy ${def?.name ?? slot.id}`}
+                  onClick={() => copy([slot])}
+                >
+                  ⧉
+                </button>
                 <Toggle
                   on={slot.enabled}
                   onChange={(enabled) => patchSlot(i, { enabled })}
@@ -1017,6 +1361,18 @@ function General({ s, update }: TabProps) {
         <Toggle on={s.ask_tools} onChange={(ask_tools) => update({ ask_tools })} />
       </Row>
       <Row
+        label="Quick Ask model"
+        k={["ask_model"]}
+        hint="Sonnet is fast and cheap on your limit; Opus thinks harder. Also switchable in the Quick Ask header"
+      >
+        <select value={s.ask_model} onChange={(e) => update({ ask_model: e.target.value as typeof s.ask_model })}>
+          <option value="">Claude Code default</option>
+          <option value="sonnet">Sonnet</option>
+          <option value="opus">Opus</option>
+          <option value="haiku">Haiku</option>
+        </select>
+      </Row>
+      <Row
         label="Snip & ask"
         k={["snip_hotkey"]}
         hint="drag over part of the screen, then ask Claude about it"
@@ -1083,8 +1439,8 @@ function DefaultWidgets() {
 
 type MonitorInfo = { id: string; label: string; primary: boolean };
 
-/** Which monitor the dock is on (dragging it to another screen also moves it), and whether Windows'
- *  taskbar stays on the others. Only shown with more than one monitor. */
+/** Which monitor the dock is on (dragging it to another screen also moves it), or every one, and
+ *  whether Windows' taskbar stays on the others. Only shown with more than one monitor. */
 function MonitorRows({ s, update }: TabProps) {
   const [mons, setMons] = useState<MonitorInfo[]>([]);
   useEffect(() => {
@@ -1105,9 +1461,14 @@ function MonitorRows({ s, update }: TabProps) {
             ))}
         </select>
       </Row>
-      <Row label="Hide Windows' taskbar on other displays" k={["hide_other_taskbars"]} hint="off: the other displays keep their own taskbar, set to auto-hide (Windows applies auto-hide to every display)">
-        <Toggle on={s.hide_other_taskbars} onChange={(hide_other_taskbars) => update({ hide_other_taskbars })} />
+      <Row label="Show a dock on every display" k={["all_monitors"]} hint="the same dock on each screen; the one above is the main dock (hotkeys open beside it)">
+        <Toggle on={s.all_monitors} onChange={(all_monitors) => update({ all_monitors })} />
       </Row>
+      {!s.all_monitors && (
+        <Row label="Hide Windows' taskbar on other displays" k={["hide_other_taskbars"]} hint="off: the other displays keep their own taskbar, set to auto-hide (Windows applies auto-hide to every display)">
+          <Toggle on={s.hide_other_taskbars} onChange={(hide_other_taskbars) => update({ hide_other_taskbars })} />
+        </Row>
+      )}
     </>
   );
 }

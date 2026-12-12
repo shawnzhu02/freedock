@@ -250,7 +250,8 @@ pub mod win {
     /// others only if the user asked (otherwise those monitors would have no taskbar at all).
     fn should_hide(h: HWND) -> bool {
         use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
-        match crate::appbar::with_settings(|d, s| (d, s.hide_other_taskbars)) {
+        // A dock on every monitor replaces every taskbar.
+        match crate::appbar::with_settings(|d, s| (d, s.hide_other_taskbars || s.all_monitors)) {
             None | Some((_, true)) => true,
             Some((d, false)) => unsafe {
                 MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)

@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { windowLabel } from "./lib/active";
 import { getSettings, isVertical, onSettings, type Settings } from "./settings";
 import Glass, { GLASS_STYLES } from "./widgets/Glass";
 import { byId } from "./widgets/registry";
 import { slotKeys } from "./lib/moods";
 import { isLight, span } from "./lib/contrast";
+import { onDprChange } from "./lib/dpr";
+import { glassLook } from "./lib/styles";
 
 
 /** The dock: one row of rounded cells on a glass bar, in the order the settings list them.
@@ -61,7 +65,8 @@ export default function Dock() {
     getSettings().then(setSettings).catch(() => setSettings(null));
     const off = onSettings(setSettings);
     invoke<boolean>("dock_visible").then(setShown).catch(() => {});
-    const offVis = listen<boolean>("dock-visibility", (e) => setShown(e.payload));
+    // Each dock tucks on its own: hear only this window's event.
+    const offVis = getCurrentWebviewWindow().listen<boolean>("dock-visibility", (e) => setShown(e.payload));
     const offEdit = listen<boolean>("edit-mode", (e) => setEditing(e.payload));
     // A mood switch fades the new row in (CSS skips it when Windows asks for less motion).
     let fadeT = 0;
@@ -98,7 +103,17 @@ export default function Dock() {
       }
     });
     ro.observe(el);
-    return () => ro.disconnect();
+    // On a monitor with another scale the same row is a different number of screen pixels: send
+    // the width again, so the pill is cut for this monitor.
+    const offDpr = onDprChange(() => {
+      const box = el.getBoundingClientRect();
+      last = Math.ceil(vertical ? box.height : box.width) + 2 * 7;
+      invoke("dock_fit", { width: last }).catch(() => {});
+    });
+    return () => {
+      ro.disconnect();
+      offDpr();
+    };
   }, [shape, ready, vertical]);
 
   // Too many cells for the widest the dock may be: compact the text cells a step at a time. The window
@@ -131,9 +146,11 @@ export default function Dock() {
     const ro = new ResizeObserver(check);
     ro.observe(el);
     window.addEventListener("resize", check);
+    const offDpr = onDprChange(check);
     check();
     return () => {
       clearTimeout(t);
+      offDpr();
       ro.disconnect();
       window.removeEventListener("resize", check);
     };
@@ -165,7 +182,7 @@ export default function Dock() {
     <>
     <main
       ref={dockEl}
-      className={`dock style-${settings.style} shape-${shape} edge-${settings.edge}${vertical ? " vertical" : ""}${glass && glassOk ? " has-glass" : ""}${shown ? "" : " tucked"}${editing ? " editing" : ""}${tight ? ` tight tight${tight}` : ""}${fading ? " moodfade" : ""}`}
+      className={`dock style-${settings.style} shape-${shape} edge-${settings.edge}${vertical ? " vertical" : ""}${glass && glassOk ? " has-glass" : ""}${shown ? "" : " tucked"}${editing ? " editing" : ""}${settings.tile_fill === false ? " bare" : ""}${tight ? ` tight tight${tight}` : ""}${fading ? " moodfade" : ""}`}
       style={vars}
       onMouseOver={overDock}
       onMouseLeave={() => clearTimeout(endPreview.current)}
@@ -198,9 +215,11 @@ export default function Dock() {
           radius={shape === "pill" ? settings.radius : 0}
           tint={settings.glass_tint}
           blur={settings.glass_blur}
+          glass={glassLook(settings)}
           live={settings.glass_live}
           onReady={onReady}
           onLuma={onLuma}
+          window={windowLabel()}
         />
       )}
       <div className="row" ref={row}>

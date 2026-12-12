@@ -98,7 +98,13 @@
       data:
         q.get("wall") === "split"
           ? svg('<defs><linearGradient id="w" x1="0" x2="1"><stop offset="0" stop-color="#fdfcf7"/><stop offset=".45" stop-color="#f0ece0"/><stop offset=".55" stop-color="#2a3550"/><stop offset="1" stop-color="#121826"/></linearGradient></defs><rect width="1600" height="1000" fill="url(#w)"/>', 1600, 1000)
-          : null,
+          : q.get("wall") === "scene"
+            ? // `?wall=scene`: colours, hard edges and small shapes, so the glass's bending, colour
+              // split, blur and grain all have something to show on (scripts/preview/styles.mjs).
+              svg('<defs><linearGradient id="s" x1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff7a59"/><stop offset=".35" stop-color="#ffd166"/><stop offset=".65" stop-color="#3fb8af"/><stop offset="1" stop-color="#3a3f8f"/></linearGradient></defs><rect width="1600" height="1000" fill="url(#s)"/>' +
+                Array.from({ length: 40 }, (_, i) => `<rect x="${i * 40}" y="900" width="14" height="100" fill="${i % 2 ? "#ffffff" : "#101425"}"/>`).join("") +
+                Array.from({ length: 16 }, (_, i) => `<circle cx="${50 + i * 100}" cy="${950 + (i % 3) * 18}" r="${14 + (i % 4) * 6}" fill="${["#ff2d55", "#0a84ff", "#30d158", "#ffffff"][i % 4]}"/>`).join(""), 1600, 1000)
+            : null,
       fit: "fill",
     }),
     geometry: () => ({ mon_w: Math.max(innerWidth, 1600), mon_h: Math.max(innerHeight, 1000), left: 0, top: Math.max(0, 1000 - innerHeight), width: innerWidth, height: innerHeight }),

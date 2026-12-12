@@ -83,11 +83,6 @@ fn watch_outside_clicks(win: WebviewWindow) {
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
     let g = OPEN_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    let dock = win
-        .app_handle()
-        .get_webview_window("dock")
-        .and_then(|d| d.hwnd().ok())
-        .map(|h| h.0 as isize);
     let Ok(me) = win.hwnd().map(|h| h.0 as isize) else {
         return;
     };
@@ -116,7 +111,7 @@ fn watch_outside_clicks(win: WebviewWindow) {
             if now && !was && !IN_APP_MENU.load(Ordering::SeqCst) {
                 let mut p = POINT::default();
                 let _ = unsafe { GetCursorPos(&mut p) };
-                if !inside(me, p) && !dock.is_some_and(|d| inside(d, p)) {
+                if !inside(me, p) && !dock_handles().into_iter().any(|d| inside(d, p)) {
                     blur_close(&win);
                     return;
                 }
@@ -171,6 +166,8 @@ static CLOAKED: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 fn reveal(win: &WebviewWindow, why: &str) {
     log(&format!("reveal ({why})"));
+    // Last check before it is seen: the right size for the monitor it is on.
+    settle(win);
     cloak(win, false);
     // The page finishes its open animation on this too, in case its own timing never ran.
     let _ = win.emit_to(LABEL, "popup-revealed", ());
@@ -273,6 +270,53 @@ fn watch_app_menu(win: WebviewWindow) {
 }
 /// Where along the dock's edge the popup was last opened (physical px), so a resize keeps its place.
 static ANCHOR: Mutex<Option<i32>> = Mutex::new(None);
+/// The size the open flyout was asked to be, in logical px. The window's own size is never read back
+/// for this: on a monitor with another scale Windows resizes the window by itself while it moves,
+/// and a size read then was kept as the flyout's width until the next open.
+static WANT: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+
+/// Put the flyout back at the size and place it was asked for, if anything moved or resized it since
+/// (Windows does, when the window lands on a monitor with another scale).
+fn settle(win: &WebviewWindow) {
+    let (w, h) = *WANT.lock().unwrap_or_else(|e| e.into_inner());
+    if w > 0.0 {
+        position(win.app_handle(), win, w, h, None);
+    }
+}
+/// The dock window the open flyout belongs to (it opens beside that one). Empty = the main dock.
+static ORIGIN: Mutex<String> = Mutex::new(String::new());
+/// The dock window whose cell asked for the next flyout (see `from`).
+static NEXT_ORIGIN: Mutex<Option<String>> = Mutex::new(None);
+
+/// A cell in the dock window `label` is about to open a flyout or a preview: it opens beside that
+/// dock. Anything else (a hotkey, a timer) opens beside the main dock.
+pub fn from(label: &str) {
+    *NEXT_ORIGIN.lock().unwrap_or_else(|e| e.into_inner()) =
+        crate::is_dock(label).then(|| label.to_string());
+}
+
+fn take_origin() {
+    let next = NEXT_ORIGIN.lock().unwrap_or_else(|e| e.into_inner()).take();
+    *ORIGIN.lock().unwrap_or_else(|e| e.into_inner()) = next.unwrap_or_default();
+}
+
+/// The dock the open flyout belongs to (the main one if that dock is gone).
+fn origin_dock(app: &AppHandle) -> Option<WebviewWindow> {
+    let label = ORIGIN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    (!label.is_empty())
+        .then(|| app.get_webview_window(&label))
+        .flatten()
+        .or_else(|| app.get_webview_window("dock"))
+}
+
+/// Every dock window's handle: the pointer over any of them counts as "on the dock".
+#[cfg(windows)]
+fn dock_handles() -> Vec<isize> {
+    crate::appbar::handles()
+        .into_iter()
+        .map(|(h, _)| h)
+        .collect()
+}
 
 /// Tallest a flyout may grow to fit its content, in logical px.
 pub const FIT_MAX: f64 = 640.0;
@@ -392,9 +436,7 @@ fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         }
     }
     let me = win.clone();
-    win.on_window_event(move |e| {
-        on_event(&me, e)
-    });
+    win.on_window_event(move |e| on_event(&me, e));
     Ok(win)
 }
 
@@ -409,6 +451,9 @@ fn on_event(me: &WebviewWindow, e: &WindowEvent) {
             }
             blur_close(me);
         }
+        // The window crossed to a monitor with another scale and Windows resized it to match: put
+        // back the size the flyout was asked for.
+        WindowEvent::ScaleFactorChanged { .. } => settle(me),
         _ => {}
     }
 }
@@ -460,29 +505,76 @@ fn selftest(app: AppHandle) {
     std::thread::spawn(move || {
         let before = unsafe { GetForegroundWindow() }.0 as i64;
         log("selftest start");
-        for mode in ["quick", "calendar", "start", "tray", "power", "quick"] {
-            let a = app.clone();
-            let _ = app.run_on_main_thread(move || open(&a, mode, String::new(), None));
-            std::thread::sleep(Duration::from_millis(1500));
-            let win = app.get_webview_window(LABEL);
-            let up = win
-                .as_ref()
-                .and_then(|w| w.is_visible().ok())
-                .unwrap_or(false);
-            let me = win.and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize);
-            let fg = unsafe { GetForegroundWindow() }.0 as isize;
-            log(&format!(
-                "selftest {mode}: up after 1.5 s={up} focused={} cloaked={}",
-                Some(fg) == me,
-                CLOAKED.load(Ordering::SeqCst)
-            ));
-            let a = app.clone();
-            let _ = app.run_on_main_thread(move || hide(&a));
-            std::thread::sleep(Duration::from_millis(400));
+        // Beside every dock in turn and back to the first, so a flyout that crosses to a monitor
+        // with another scale (and back) is checked for its size too.
+        let mut docks: Vec<String> = crate::appbar::handles().into_iter().map(|d| d.1).collect();
+        if docks.len() > 1 {
+            docks.push(docks[0].clone());
+        }
+        if docks.is_empty() {
+            docks.push("dock".into());
+        }
+        for (round, dock) in docks.iter().enumerate() {
+            let modes: &[&str] = if round == 0 {
+                &["quick", "calendar", "start", "tray", "power", "quick"]
+            } else {
+                &["quick", "calendar", "start"]
+            };
+            for &mode in modes {
+                let (a, d) = (app.clone(), dock.clone());
+                let _ = app.run_on_main_thread(move || {
+                    from(&d);
+                    open(&a, mode, String::new(), None)
+                });
+                std::thread::sleep(Duration::from_millis(1500));
+                let win = app.get_webview_window(LABEL);
+                let up = win
+                    .as_ref()
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false);
+                let me = win.and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize);
+                let fg = unsafe { GetForegroundWindow() }.0 as isize;
+                log(&format!(
+                    "selftest {mode} @ {dock}: up after 1.5 s={up} focused={} cloaked={} size {}",
+                    Some(fg) == me,
+                    CLOAKED.load(Ordering::SeqCst),
+                    size_check(&app, mode)
+                ));
+                let a = app.clone();
+                let _ = app.run_on_main_thread(move || hide(&a));
+                std::thread::sleep(Duration::from_millis(400));
+            }
         }
         crate::apps::win::focus(before);
         log("selftest end");
     });
+}
+
+/// For the self-test: whether the open flyout has the width its mode asks for on the monitor it is
+/// on, and the place worked out for it. "ok", or "FAIL" with what it has and what it should have.
+#[cfg(windows)]
+fn size_check(app: &AppHandle, mode: &str) -> String {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let (w, h) = *WANT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(hwnd) = app.get_webview_window(LABEL).and_then(|w| w.hwnd().ok()) else {
+        return "FAIL no window".into();
+    };
+    let Some((x, y, pw, ph, scale)) = target_rect(app, w, h, None) else {
+        return "FAIL no dock".into();
+    };
+    let mut r = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+    let got = (r.left, r.top, r.right - r.left, r.bottom - r.top);
+    let width = (size_for(mode).0 * scale).round() as i32;
+    if got == (x, y, pw, ph) && got.2 == width {
+        format!("ok {}x{} scale {scale}", got.2, got.3)
+    } else {
+        format!(
+            "FAIL got {},{} {}x{} want {x},{y} {pw}x{ph} (mode width {width}) scale {scale}",
+            got.0, got.1, got.2, got.3
+        )
+    }
 }
 
 /// Safety net for every way a flyout could be left behind. The normal paths (losing focus, the
@@ -497,14 +589,11 @@ fn watchdog(app: AppHandle) {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetForegroundWindow, GetWindowRect, IsWindowVisible,
     };
-    let (Some(me), dock) = (
-        app.get_webview_window(LABEL)
-            .and_then(|w| w.hwnd().ok())
-            .map(|h| h.0 as isize),
-        app.get_webview_window("dock")
-            .and_then(|w| w.hwnd().ok())
-            .map(|h| h.0 as isize),
-    ) else {
+    let Some(me) = app
+        .get_webview_window(LABEL)
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize)
+    else {
         return;
     };
     std::thread::spawn(move || {
@@ -532,7 +621,7 @@ fn watchdog(app: AppHandle) {
             let stranded = if preview {
                 let mut p = POINT::default();
                 let _ = unsafe { GetCursorPos(&mut p) };
-                !inside(me, p) && !dock.is_some_and(|d| inside(d, p))
+                !inside(me, p) && !dock_handles().into_iter().any(|d| inside(d, p))
             } else {
                 let fg = unsafe { GetForegroundWindow() }.0 as isize;
                 fg != me && !IN_APP_MENU.load(Ordering::SeqCst)
@@ -573,6 +662,7 @@ pub fn state() -> Option<Mode> {
 /// Open in `mode`. `anchor` is a point along the dock's edge in the dock window's logical px
 /// (None = the dock's middle).
 pub fn open(app: &AppHandle, mode: &str, prefill: String, anchor: Option<f64>) {
+    take_origin();
     let Some(win) = app.get_webview_window(LABEL) else {
         return;
     };
@@ -631,55 +721,124 @@ pub fn fit(app: &AppHandle, height: f64) {
     if !win.is_visible().unwrap_or(false) {
         return;
     }
-    let Ok(Some(mon)) = win.current_monitor() else {
+    let w = WANT.lock().unwrap_or_else(|e| e.into_inner()).0;
+    if w <= 0.0 {
         return;
-    };
-    let Ok(size) = win.inner_size() else { return };
-    let w = size.width as f64 / mon.scale_factor();
+    }
     position(app, &win, w, height.clamp(60.0, FIT_MAX), None);
 }
 
 /// Size the popup and put it beside the dock. `anchor` (dock logical px) is used on open; a resize
 /// reuses the anchor from the last open.
 fn position(app: &AppHandle, win: &WebviewWindow, w: f64, h: f64, anchor: Option<f64>) {
-    let Some((x, y, pw, ph)) = target_rect(app, w, h, anchor) else {
+    *WANT.lock().unwrap_or_else(|e| e.into_inner()) = (w, h);
+    #[cfg(windows)]
+    let opening = anchor.is_some();
+    let Some((x, y, pw, ph, scale)) = target_rect(app, w, h, anchor) else {
         let _ = win.set_size(LogicalSize::new(w, h));
         return;
     };
-    // One call for size and place: two separate calls showed a frame where the window had grown
-    // away from the dock before it jumped back, which flashed on every height change.
     #[cfg(windows)]
     if let Ok(hwnd) = win.hwnd() {
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        let Some((before, passes)) = set_rect(hwnd.0 as isize, (x, y, pw, ph), scale) else {
+            return;
         };
-        let mut r = RECT::default();
-        let same = unsafe { GetWindowRect(hwnd, &mut r) }.is_ok()
-            && (r.left, r.top, r.right - r.left, r.bottom - r.top) == (x, y, pw, ph);
-        if !same {
-            unsafe {
-                let _ = SetWindowPos(hwnd, None, x, y, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-            // The glass reads the window's place from geometry; tell it now rather than letting it
-            // draw one frame at the old place.
-            let _ = app.emit_to(LABEL, "geometry-changed", ());
+        let (now, got) = rect_and_dpi(hwnd.0 as isize);
+        if opening || before != now || passes > 1 || got != (x, y, pw, ph) {
+            log(&format!(
+                "place {x},{y} {pw}x{ph} scale {scale} dpi {before}->{now} passes {passes}{}",
+                if got == (x, y, pw, ph) {
+                    String::new()
+                } else {
+                    format!(" FAIL got {},{} {}x{}", got.0, got.1, got.2, got.3)
+                }
+            ));
         }
+        // The glass reads the window's place from geometry; tell it now rather than letting it
+        // draw one frame at the old place.
+        let _ = app.emit_to(LABEL, "geometry-changed", ());
         return;
     }
+    let _ = scale;
     let _ = win.set_size(tauri::PhysicalSize::new(pw as u32, ph as u32));
     let _ = win.set_position(PhysicalPosition::new(x, y));
 }
 
+/// A window's DPI (96 = 100%) and its rect as (x, y, width, height), physical px.
+#[cfg(windows)]
+fn rect_and_dpi(raw: isize) -> (u32, (i32, i32, i32, i32)) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let h = HWND(raw as *mut _);
+    let mut r = RECT::default();
+    let _ = unsafe { GetWindowRect(h, &mut r) };
+    (
+        unsafe { GetDpiForWindow(h) },
+        (r.left, r.top, r.right - r.left, r.bottom - r.top),
+    )
+}
+
+/// Size and place a window in one go, in physical px, on a monitor whose scale is `scale`. Used for
+/// the flyout and the settings panel, which open on whichever monitor the dock they belong to is on.
+/// Returns None when the window was already there, else its DPI before and how many tries it took.
+///
+/// One call for size and place: two separate calls showed a frame where the window had grown away
+/// from the dock before it jumped back, which flashed on every height change.
+///
+/// When the window crosses to a monitor with another scale, Windows resizes it by the ratio of the
+/// two scales, on top of the size given here (already in that monitor's pixels): it came up too
+/// small or too big, once. So it is moved across first, Windows does its resize, and only then is
+/// it given its size.
+#[cfg(windows)]
+pub(crate) fn set_rect(raw: isize, want: (i32, i32, i32, i32), scale: f64) -> Option<(u32, u32)> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+    let (before, now) = rect_and_dpi(raw);
+    if now == want {
+        return None;
+    }
+    let h = HWND(raw as *mut _);
+    let (x, y, w, hgt) = want;
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    let mut passes = 1;
+    unsafe {
+        if before != (scale * 96.0).round() as u32 {
+            let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | flags);
+        }
+        let _ = SetWindowPos(h, None, x, y, w, hgt, flags);
+        // Still not it (the resize came with this call instead): the window has that monitor's
+        // scale by now, so a second time holds.
+        if rect_and_dpi(raw).1 != want {
+            passes = 2;
+            let _ = SetWindowPos(h, None, x, y, w, hgt, flags);
+        }
+    }
+    Some((before, passes))
+}
+
+/// The dock a flyout opened from a cell in the window `label` belongs to: that dock, or the open
+/// flyout's dock when the flyout itself asks. None = the main dock.
+pub fn dock_for(label: &str) -> Option<String> {
+    if crate::is_dock(label) {
+        return Some(label.to_string());
+    }
+    let origin = ORIGIN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    (label == LABEL && !origin.is_empty()).then_some(origin)
+}
+
 /// Where the popup goes for a `w` x `h` (logical px) card: next to the dock, centred on `anchor`
-/// (or the last anchor). Physical px: (x, y, width, height). None when the dock isn't there.
+/// (or the last anchor). Physical px: (x, y, width, height), then the scale of the dock's monitor.
+/// None when the dock isn't there.
 fn target_rect(
     app: &AppHandle,
     w: f64,
     h: f64,
     anchor: Option<f64>,
-) -> Option<(i32, i32, i32, i32)> {
-    let dock = app.get_webview_window("dock")?;
+) -> Option<(i32, i32, i32, i32, f64)> {
+    let dock = origin_dock(app)?;
     let (Ok(p), Ok(s), Ok(Some(mon))) = (
         dock.outer_position(),
         dock.outer_size(),
@@ -711,7 +870,7 @@ fn target_rect(
         edge,
         anchor,
     );
-    Some((x, y, size.0, size.1))
+    Some((x, y, size.0, size.1, scale))
 }
 
 pub fn hide(app: &AppHandle) {
@@ -783,8 +942,11 @@ pub fn preview(app: &AppHandle, key: String, n: usize, anchor: Option<f64>) {
     };
     let visible = win.is_visible().unwrap_or(false);
     if n == 0 || (visible && state().is_some_and(|m| m.mode != "thumbs")) {
+        // Nothing opens: the next flyout must not inherit this cell's dock.
+        NEXT_ORIGIN.lock().unwrap_or_else(|e| e.into_inner()).take();
         return;
     }
+    take_origin();
     let m = Mode {
         mode: "thumbs".into(),
         prefill: key,
@@ -803,7 +965,7 @@ pub fn preview(app: &AppHandle, key: String, n: usize, anchor: Option<f64>) {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     // The dock closes the preview as soon as the pointer moves to another of its widgets.
-    let _ = app.emit_to("dock", "preview-shown", ());
+    let _ = app.emit("preview-shown", ());
     let g = PREVIEW_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let app = app.clone();
     let raw = hwnd.0 as isize;
@@ -818,10 +980,6 @@ pub fn preview(app: &AppHandle, key: String, n: usize, anchor: Option<f64>) {
                 && p.y >= r.top - 6
                 && p.y < r.bottom + 6
         };
-        let dock = app
-            .get_webview_window("dock")
-            .and_then(|d| d.hwnd().ok())
-            .map(|h| h.0 as isize);
         let mut away = 0u32;
         loop {
             std::thread::sleep(Duration::from_millis(80));
@@ -837,7 +995,7 @@ pub fn preview(app: &AppHandle, key: String, n: usize, anchor: Option<f64>) {
             }
             let mut p = POINT::default();
             let _ = unsafe { GetCursorPos(&mut p) };
-            if inside(raw, p) || dock.is_some_and(|d| inside(d, p)) {
+            if inside(raw, p) || dock_handles().into_iter().any(|d| inside(d, p)) {
                 away = 0;
             } else {
                 away += 80;
@@ -877,6 +1035,7 @@ pub fn toggle(app: &AppHandle, mode: &str, prefill: String, anchor: Option<f64>)
         .unwrap_or_else(|e| e.into_inner())
         .is_some_and(|t| t.elapsed() < Duration::from_millis(350));
     if same && (visible || just_blurred) && (prefill.is_empty() || mode == "appmenu") {
+        NEXT_ORIGIN.lock().unwrap_or_else(|e| e.into_inner()).take();
         hide(app);
     } else {
         open(app, mode, prefill, anchor);

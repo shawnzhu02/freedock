@@ -16,6 +16,12 @@ the same web app on a different `#hash`:
 | Flyout | `ask` | `popup.rs` | `src/popup/Popup.tsx`: one view at a time, by *mode* |
 | Settings | `settings` | `panel.rs` (built when opened) | `src/settings/Panel.tsx` |
 
+With "Show a dock on every display" on, each other monitor gets one more dock window, labelled
+`dock-<device>` (e.g. `dock-DISPLAY2`), built in `sync_docks` in `lib.rs`. It runs the same page as
+`dock`. Use `is_dock(label)` (Rust) or `isDock(label)` (`src/lib/active.ts`) instead of comparing
+with `"dock"`, and `appbar::handles()` for every dock window. Each dock tucks on its own, so
+`dock-visibility` is sent to one window (`emit_to`) and heard with `getCurrentWebviewWindow().listen`.
+
 Full map: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Widget catalog: [docs/WIDGETS.md](docs/WIDGETS.md).
 
 ## Commands
@@ -40,6 +46,7 @@ changes, use the preview tools instead. They build the UI against a fake backend
 ```sh
 npm run preview:states -- --only weather,moon-phase   # hover sweep: contact sheet of every cell, dark and light, bottom and left edges
 npm run preview:flyouts -- --only quick,media         # opens each flyout the way Rust does and reports flicker
+npm run preview:styles                                # every style and glass preset, at 100% and 150% scale
 node scripts/preview/showcase.mjs                     # the README screenshots
 ```
 
@@ -55,6 +62,8 @@ commands return `null`.
   closes. Read it first when a flyout doesn't appear, flickers or won't close.
 - **Self-test:** create an empty file named `selftest` in that folder while the dock runs. It opens
   several flyouts one after another and logs whether each came up, had focus and was uncloaked.
+  With a dock on every display it does so beside each dock in turn and back, and logs `size ok` or
+  `size FAIL` (the flyout's size and place against what its monitor's scale asks for).
 - **Rust errors** go to stderr, which shows in the `npm run tauri dev` terminal. Commands return
   `Result<_, String>`, and the UI gets the message as a rejected `invoke`.
 - **Taskbar stuck hidden:** `freedock.exe --restore-taskbar` (a dev build is at
@@ -97,8 +106,19 @@ Windows-only code sits behind `#[cfg(windows)]` with a `#[cfg(not(windows))]` fa
 Tiles live in `src/popup/Quick.tsx` (the `ALL_TILES` list) with their backends in `quick.rs` / `qs.rs`.
 
 ### Add a theme
-Dock styles are `style-<name>` classes in `src/dock.css` plus an entry in the Look tab
-(`src/settings/Panel.tsx`) and the `Style` type in `src/settings.ts`.
+A style is one entry in `STYLES` in `src/lib/styles.ts` (id, name, swatch; the Look tab lists them
+from there), its `style-<name>` colour tokens in `src/dock.css`, and its id in the `Style` type in
+`src/settings.ts`. A glass style also gets a `glass` tint in that entry and its id in `is_glass`
+in `src-tauri/src/settings.rs` (live glass asks it). A flat style can give flyouts and the settings
+panel its fill: `.card.style-<name>` in `src/popup/popup.css`, `.panel.style-<name>` in
+`src/settings/panel.css`. See them all with `npm run preview:styles`.
+
+### Change how the glass looks
+The shader is `FRAG` in `src/widgets/Glass.tsx`. Its strengths are settings (`glass_*`, read through
+`glassLook` in `src/lib/styles.ts`) with sliders in Settings > Look > Glass; a new one is a setting
+(recipe above), a field in `GlassLook`, a uniform, and a value in each of `GLASS_PRESETS`. Sizes in
+the shader are in canvas pixels: multiply by `px` (or `dpr` in the draw code) so the glass looks the
+same on monitors with different scales.
 
 ## Rules (please keep them)
 

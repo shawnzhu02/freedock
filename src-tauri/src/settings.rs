@@ -109,6 +109,28 @@ pub struct Mood {
     pub look: Option<Look>,
 }
 
+/// A saved look: a name and the look settings it sets (THEME_KEYS in src/lib/styles.ts). The
+/// settings are kept as written, so a theme saved by a newer version survives an older one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Theme {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub set: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Whether `name` is a picture this app saved for the glass ("backdrop-<number>.jpg" or ".png"):
+/// the only files `backdrop` reads and `backdrop_delete` removes.
+pub fn backdrop_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("backdrop-") else {
+        return false;
+    };
+    let Some((stem, ext)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && stem.len() <= 20 && stem.bytes().all(|b| b.is_ascii_digit()) && matches!(ext, "jpg" | "png")
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -116,7 +138,8 @@ pub struct Settings {
     /// Where along its edge the dock sits: 0 = left/top end, 0.5 = centred, 1 = right/bottom end.
     pub offset: f64,
     pub shape: Shape,
-    /// "glass", "tinted", "midnight", "black", "white" or "clear".
+    /// "glass", "tinted", "midnight", "frost", "smoke", "accent" (drawn as glass, see `is_glass`),
+    /// "black", "graphite", "white" or "clear". The list with their looks is src/lib/styles.ts.
     pub style: String,
     /// Dock height and the gap to the screen edge, in logical pixels.
     pub height: u32,
@@ -133,9 +156,33 @@ pub struct Settings {
     /// Glass shows the live screen behind the dock (which keeps the dock out of screenshots and screen
     /// shares); off, it shows the wallpaper.
     pub glass_live: bool,
+    /// The glass's own look, for Settings > Look > Glass (drawn by src/widgets/Glass.tsx):
+    /// how far its rim bends what is behind it (1 = as designed, 0 = flat),
+    pub glass_refraction: f64,
+    /// how wide that rim is, in logical pixels,
+    pub glass_depth: f64,
+    /// how far the colours split where it bends most (0 to 1),
+    pub glass_dispersion: f64,
+    /// how strong the colours behind it show (1 = unchanged),
+    pub glass_saturation: f64,
+    /// how bright the light on its rim is (1 = as designed),
+    pub glass_shine: f64,
+    /// and how grainy it is, like sandblasted glass (0 to 1).
+    pub glass_frost: f64,
+    /// A colour of the user's own to tint the glass with ("#rrggbb"); empty = the style's colour.
+    pub glass_color: String,
+    /// A picture of the user's own shown in the glass instead of the screen: the name of a file in
+    /// the settings folder (`backdrop_name`); empty = none.
+    pub glass_image: String,
+    /// Looks the user saved (Settings > Look > Themes).
+    pub themes: Vec<Theme>,
     /// App icon size in logical px, and how much an icon grows under the pointer (1 = not at all).
     pub icon_size: u32,
     pub magnify: f64,
+    /// The text font (src/lib/fonts.ts).
+    pub font: String,
+    /// Draw each widget on its own tile; off, they sit straight on the bar like a Mac's dock.
+    pub tile_fill: bool,
     /// 12- or 24-hour clocks; None follows the Windows locale.
     pub hour12: Option<bool>,
     /// How flyouts and previews appear: "warp" (grow out of the dock), "fade", or "off".
@@ -148,6 +195,8 @@ pub struct Settings {
     /// Let Quick Ask use every tool (commands, edits, MCP servers) without asking. Off: it can only
     /// read files and search the web, so text it's shown (a web page, an email) can't make it act.
     pub ask_tools: bool,
+    /// The model Quick Ask uses: "sonnet", "opus" or "haiku". Empty = whatever Claude Code defaults to.
+    pub ask_model: String,
     /// Snip & ask; empty (off) unless the user picks one.
     pub snip_hotkey: String,
     /// The Quick settings tiles shown, in order (Edit in the flyout changes it).
@@ -191,6 +240,8 @@ pub struct Settings {
     pub shared_look: Option<Look>,
     /// The monitor the dock lives on, by its Windows device name; empty = the main monitor.
     pub monitor: String,
+    /// Show a dock on every monitor, not only on `monitor`.
+    pub all_monitors: bool,
     /// Also hide Windows' own taskbar on the monitors without the dock (off: they keep it).
     pub hide_other_taskbars: bool,
     /// A lone Windows key press opens freedock's Start instead of Windows' (a keyboard hook; off by default).
@@ -207,6 +258,15 @@ pub struct Settings {
     pub mood_number_keys: bool,
 }
 
+/// Whether a style is drawn as liquid glass (the shader in src/widgets/Glass.tsx) rather than a
+/// plain fill. Keep in step with the styles that have `glass` in src/lib/styles.ts.
+pub fn is_glass(style: &str) -> bool {
+    matches!(
+        style,
+        "glass" | "tinted" | "midnight" | "frost" | "smoke" | "accent"
+    )
+}
+
 impl Default for Settings {
     fn default() -> Self {
         let mut s = Self {
@@ -221,6 +281,15 @@ impl Default for Settings {
             accent: "#ff453a".into(),
             glass_tint: 0.5,
             glass_blur: 11.0,
+            glass_refraction: 1.0,
+            glass_depth: 22.0,
+            glass_dispersion: 0.55,
+            glass_saturation: 1.35,
+            glass_shine: 1.0,
+            glass_frost: 0.0,
+            glass_color: String::new(),
+            glass_image: String::new(),
+            themes: Vec::new(),
             icon_size: 30,
             magnify: 1.18,
             hour12: None,
@@ -234,6 +303,7 @@ impl Default for Settings {
             ask_hotkey: "Ctrl+Alt+Space".into(),
             ask_selection_hotkey: "Ctrl+Alt+A".into(),
             ask_tools: false,
+            ask_model: String::new(),
             snip_hotkey: String::new(),
             capture_hotkey: String::new(),
             quick_tiles: [
@@ -275,8 +345,11 @@ impl Default for Settings {
             previews: true,
             win_opens_start: false,
             monitor: String::new(),
+            all_monitors: false,
             hide_other_taskbars: false,
             win_number_keys: false,
+            font: "inter".into(),
+            tile_fill: true,
             web_search: "https://www.google.com/search?q={q}".into(),
         };
         normalize(&mut s);
@@ -291,6 +364,10 @@ fn widgets(ids: &[&str]) -> Vec<WidgetSlot> {
 /// Make sure there is at least one mood and the active one exists. Settings from before moods become
 /// the "Daily" mood (with the mood switcher added after the spacer), joined by two starters.
 pub fn normalize(s: &mut Settings) {
+    if !backdrop_name(&s.glass_image) {
+        s.glass_image.clear();
+    }
+    s.themes.truncate(40);
     if s.moods.is_empty() {
         let mut daily = s.widgets.clone();
         if !daily.iter().any(|w| w.id == "mood") {
@@ -578,6 +655,19 @@ mod tests {
             serde_json::from_str(r#"{"edge":"bottom","shape":"pill","style":"midnight","height":56,"margin":8,"pill_width":0.62,"lat":1.0,"lon":2.0}"#)
                 .unwrap();
         assert_eq!(old.style, "midnight");
+        // Saved before the glass controls existed: the glass draws as it did then.
+        assert_eq!(
+            (
+                old.glass_refraction,
+                old.glass_depth,
+                old.glass_dispersion,
+                old.glass_saturation,
+                old.glass_shine,
+                old.glass_frost,
+                old.glass_color.as_str()
+            ),
+            (1.0, 22.0, 0.55, 1.35, 1.0, 0.0, "")
+        );
         assert_eq!(old.hotkey, "Ctrl+Alt+D");
         assert_eq!(
             old.widgets
@@ -684,6 +774,56 @@ mod tests {
         let look = s.moods[0].look.clone().unwrap();
         assert_eq!(look.style, "black");
         assert_eq!(look.visibility, Settings::default().visibility);
-        assert_eq!(s.height, Settings::default().height, "a bad scalar still falls back");
+        assert_eq!(
+            s.height,
+            Settings::default().height,
+            "a bad scalar still falls back"
+        );
+    }
+
+    #[test]
+    fn only_our_own_pictures_count_as_backdrops() {
+        assert!(backdrop_name("backdrop-1733380000000.jpg"));
+        assert!(backdrop_name("backdrop-7.png"));
+        for bad in ["", "backdrop-.jpg", "backdrop-1.exe", "backdrop-1", "../backdrop-1.jpg", "backdrop-1/2.jpg", "backdrop-a.jpg", "settings.json"] {
+            assert!(!backdrop_name(bad), "{bad}");
+        }
+        let mut s = Settings { glass_image: "../secret.jpg".into(), ..Settings::default() };
+        normalize(&mut s);
+        assert_eq!(s.glass_image, "");
+    }
+
+    #[test]
+    fn themes_survive_a_save_and_load() {
+        let json = r##"{"themes":[{"id":"t1","name":"Dusk","set":{"style":"smoke","glass_blur":14.0,"later_key":true}}],"glass_image":"backdrop-12.png"}"##;
+        let s: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(s.themes[0].name, "Dusk");
+        assert_eq!(s.glass_image, "backdrop-12.png");
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.themes[0].set["later_key"], serde_json::Value::Bool(true));
+    }
+
+    #[test]
+    fn glass_styles_are_told_from_flat_ones() {
+        for style in ["glass", "tinted", "midnight", "frost", "smoke", "accent"] {
+            assert!(is_glass(style), "{style}");
+        }
+        for style in ["black", "graphite", "white", "clear", ""] {
+            assert!(!is_glass(style), "{style}");
+        }
+    }
+
+    #[test]
+    fn glass_controls_survive_a_save_and_load() {
+        let s = Settings {
+            style: "frost".into(),
+            glass_refraction: 1.7,
+            glass_frost: 0.6,
+            glass_color: "#00ff88".into(),
+            ..Settings::default()
+        };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
     }
 }

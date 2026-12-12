@@ -2,8 +2,10 @@
 
 Most of freedock changes from **Settings** (right-click the dock, the tray icon, or Ctrl+Alt+D):
 
-- **Look:** style (glass, tinted, midnight, black, white, clear), pill or full-width bar, size,
-  roundness, accent color, glass tint and blur, live glass.
+- **Look:** style (glass, tinted, midnight, frost, smoke, accent, black, graphite, white, clear),
+  pill or full-width bar, size, roundness, accent color, live glass, and the glass itself: presets
+  (Clear, Soft, Crystal, Frosted, Prism) or your own tint, blur, refraction, thickness, colour
+  split, vividness, shine, frost and glass colour.
 - **Widgets:** add, remove and drag to reorder. The gear on a widget shows its options.
 - **Moods:** saved layouts (Daily, Focus, Coding...) at the top of the Widgets tab. Each mood has its
   own widgets and can have its own look. Switch with the Mood widget, Ctrl+Alt+Shift+M or the tray

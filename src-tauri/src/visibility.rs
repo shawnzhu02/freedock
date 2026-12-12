@@ -175,9 +175,24 @@ pub mod win {
     /// An agent popup (Quick Ask, Claude, a widget flyout) is open: keep it shown.
     pub static POPUP: AtomicBool = AtomicBool::new(false);
     static SHOWN: AtomicBool = AtomicBool::new(true);
+    /// The extra docks that are tucked away right now, by window label.
+    static TUCKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+    /// Whether the main dock is showing.
     pub fn shown() -> bool {
         SHOWN.load(Ordering::SeqCst)
+    }
+
+    /// Whether the dock window `label` is showing (each dock tucks on its own).
+    pub fn shown_for(label: &str) -> bool {
+        if label == "dock" {
+            return shown();
+        }
+        !TUCKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|l| l == label)
     }
 
     fn rect(r: RECT) -> Rect {
@@ -229,8 +244,9 @@ pub mod win {
     pub fn start(app: tauri::AppHandle) {
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let mut state = State::default();
-            let mut maximized = false;
+            // One entry per dock window, by handle: its state and whether its monitor has a maximized window.
+            let mut docks: std::collections::HashMap<isize, (State, bool)> =
+                std::collections::HashMap::new();
             let mut idle = false;
             let mut last_enforce = Instant::now();
             let mut last_scan: Option<Instant> = None;
@@ -258,59 +274,84 @@ pub mod win {
                 else {
                     continue;
                 };
-                let h = HWND(raw as *mut _);
-                if mode == Mode::Smart
-                    && last_scan.is_none_or(|t| t.elapsed() >= Duration::from_millis(240))
-                {
-                    maximized = maximized_on(h);
+                let _ = raw;
+                let handles = crate::appbar::handles();
+                docks.retain(|h, _| handles.iter().any(|(x, _)| x == h));
+                let scan = mode == Mode::Smart
+                    && last_scan.is_none_or(|t| t.elapsed() >= Duration::from_millis(240));
+                if scan {
                     last_scan = Some(Instant::now());
                 }
-                // Nothing can hide the dock right now (the usual case): skip the pointer and monitor
-                // lookups, and sleep longer, until a maximized window or another mode changes that.
-                idle = state.shown && (mode == Mode::Always || (mode == Mode::Smart && !maximized));
-                if idle {
-                    continue;
-                }
-                let mut pt = POINT::default();
-                let mut wr = RECT::default();
-                let mut mi = MONITORINFO {
-                    cbSize: size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                unsafe {
-                    let _ = GetCursorPos(&mut pt);
-                    let _ = GetWindowRect(h, &mut wr);
-                    let _ =
-                        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi);
-                }
-                let scale = unsafe { GetDpiForWindow(h) }.max(96) as f64 / 96.0;
-                let inputs = Inputs {
-                    cursor: (pt.x, pt.y),
-                    dock: rect(wr),
-                    mon: rect(mi.rcMonitor),
-                    edge,
-                    mode,
-                    maximized,
-                    hold: HOLD.load(Ordering::SeqCst)
-                        || EDIT.load(Ordering::SeqCst)
-                        || POPUP.load(Ordering::SeqCst)
-                        || crate::apps::win::START_OPEN.load(Ordering::SeqCst),
-                    now: t0.elapsed().as_millis() as u64,
-                    show_delay: show_delay.min(2000) as u64,
-                    show_distance: (show_distance as f64 * scale).round() as i32,
-                    hide_distance: (hide_distance as f64 * scale).round() as i32,
-                    hide_delay: hide_delay as u64,
-                };
-                let was = state.shown;
-                state = next(state, &inputs);
-                if state.shown != was {
-                    SHOWN.store(state.shown, Ordering::SeqCst);
-                    if let Some(w) = app.get_webview_window("dock") {
-                        // Hidden, clicks pass through to the window underneath; the pointer is watched here.
-                        let _ = w.set_ignore_cursor_events(!state.shown);
+                let mut all_idle = true;
+                for (raw, label) in &handles {
+                    let (raw, label) = (*raw, label.as_str());
+                    let (mut state, mut maximized) = docks.get(&raw).copied().unwrap_or_default();
+                    let h = HWND(raw as *mut _);
+                    if scan {
+                        maximized = maximized_on(h);
                     }
-                    let _ = app.emit("dock-visibility", state.shown);
+                    // Nothing can hide this dock right now (the usual case): skip the pointer and monitor
+                    // lookups, and sleep longer, until a maximized window or another mode changes that.
+                    if state.shown && (mode == Mode::Always || (mode == Mode::Smart && !maximized))
+                    {
+                        docks.insert(raw, (state, maximized));
+                        continue;
+                    }
+                    all_idle = false;
+                    let mut pt = POINT::default();
+                    let mut wr = RECT::default();
+                    let mut mi = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    unsafe {
+                        let _ = GetCursorPos(&mut pt);
+                        let _ = GetWindowRect(h, &mut wr);
+                        let _ = GetMonitorInfoW(
+                            MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST),
+                            &mut mi,
+                        );
+                    }
+                    let scale = unsafe { GetDpiForWindow(h) }.max(96) as f64 / 96.0;
+                    let inputs = Inputs {
+                        cursor: (pt.x, pt.y),
+                        dock: rect(wr),
+                        mon: rect(mi.rcMonitor),
+                        edge,
+                        mode,
+                        maximized,
+                        hold: HOLD.load(Ordering::SeqCst)
+                            || EDIT.load(Ordering::SeqCst)
+                            || POPUP.load(Ordering::SeqCst)
+                            || crate::apps::win::START_OPEN.load(Ordering::SeqCst),
+                        now: t0.elapsed().as_millis() as u64,
+                        show_delay: show_delay.min(2000) as u64,
+                        show_distance: (show_distance as f64 * scale).round() as i32,
+                        hide_distance: (hide_distance as f64 * scale).round() as i32,
+                        hide_delay: hide_delay as u64,
+                    };
+                    let was = state.shown;
+                    state = next(state, &inputs);
+                    if state.shown != was {
+                        if label == "dock" {
+                            SHOWN.store(state.shown, Ordering::SeqCst);
+                        } else {
+                            let mut t = TUCKED.lock().unwrap_or_else(|e| e.into_inner());
+                            t.retain(|l| l != label);
+                            if !state.shown {
+                                t.push(label.to_string());
+                            }
+                        }
+                        if let Some(w) = app.get_webview_window(label) {
+                            // Hidden, clicks pass through to the window underneath; the pointer is watched here.
+                            let _ = w.set_ignore_cursor_events(!state.shown);
+                        }
+                        // Only that dock's page hears it: the others tuck on their own.
+                        let _ = app.emit_to(label, "dock-visibility", state.shown);
+                    }
+                    docks.insert(raw, (state, maximized));
                 }
+                idle = all_idle;
             }
         });
     }
